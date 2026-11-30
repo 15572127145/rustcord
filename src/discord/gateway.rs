@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use super::Event;
-use super::model::{Emoji, Message, User};
+use super::model::{Emoji, Message, User, VoiceState};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -267,6 +267,35 @@ async fn connect_and_run(
                                             channel_id: channel_id.to_string(),
                                             message_id: message_id.to_string(),
                                         })
+                                        .await;
+                                }
+                            }
+                            "GUILD_CREATE" => {
+                                // this is the only place the initial voice roster arrives
+                                if let (Some(guild_id), Some(states)) = (
+                                    data["id"].as_str(),
+                                    data["voice_states"].as_array(),
+                                ) {
+                                    let states: Vec<VoiceState> = states
+                                        .iter()
+                                        .filter_map(|state| {
+                                            serde_json::from_value::<VoiceState>(state.clone()).ok()
+                                        })
+                                        .collect();
+                                    let _ = events
+                                        .send(Event::VoiceStates {
+                                            guild_id: guild_id.to_string(),
+                                            states,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "VOICE_STATE_UPDATE" => {
+                                if let Ok(state) =
+                                    serde_json::from_value::<VoiceState>(data.clone())
+                                {
+                                    let _ = events
+                                        .send(Event::VoiceStateUpdated(state))
                                         .await;
                                 }
                             }

@@ -68,6 +68,12 @@ struct ReplyTarget {
     preview: String,
 }
 
+struct VoiceMember {
+    user_id: String,
+    name: String,
+    muted: bool,
+}
+
 struct Rustcord {
     user: Option<User>,
     guilds: Vec<Guild>,
@@ -77,6 +83,8 @@ struct Rustcord {
     selected_channel: Option<String>,
     messages: HashMap<String, Vec<Message>>,
     unread: HashMap<String, usize>,
+    /// guild id -> voice channel id -> who is connected
+    voice: HashMap<String, HashMap<String, Vec<VoiceMember>>>,
     typing: HashMap<String, (String, Instant)>,
     selected_message: Option<String>,
     replying_to: Option<ReplyTarget>,
@@ -111,6 +119,7 @@ impl Rustcord {
             selected_channel: None,
             messages: HashMap::new(),
             unread: HashMap::new(),
+            voice: HashMap::new(),
             typing: HashMap::new(),
             selected_message: None,
             replying_to: None,
@@ -153,6 +162,7 @@ impl Rustcord {
         let session = self.session;
 
         self.commands = Some(command_tx);
+        self.voice.clear();
         self.login_open = true;
         self.connecting = true;
         self.login_error = None;
@@ -206,6 +216,7 @@ impl Rustcord {
         self.messages.clear();
         self.unread.clear();
         self.typing.clear();
+        self.voice.clear();
         self.selected_message = None;
         self.replying_to = None;
         self.editing = None;
@@ -428,6 +439,44 @@ impl Rustcord {
                 self.update_message(&channel_id, &message_id, |message| {
                     message.reactions.clear();
                 });
+            }
+            Event::VoiceStates { guild_id, states } => {
+                let mut channels: HashMap<String, Vec<VoiceMember>> = HashMap::new();
+                for state in states {
+                    let Some(channel_id) = state.channel_id.clone() else {
+                        continue;
+                    };
+                    let name = state
+                        .display_name()
+                        .unwrap_or_else(|| state.user_id.clone());
+                    channels.entry(channel_id).or_default().push(VoiceMember {
+                        user_id: state.user_id.clone(),
+                        name,
+                        muted: state.is_muted(),
+                    });
+                }
+                self.voice.insert(guild_id, channels);
+            }
+            Event::VoiceStateUpdated(state) => {
+                let Some(guild_id) = state.guild_id.clone() else {
+                    // dm/group calls aren't listed in the sidebar
+                    return;
+                };
+                let roster = self.voice.entry(guild_id).or_default();
+                for members in roster.values_mut() {
+                    members.retain(|member| member.user_id != state.user_id);
+                }
+                roster.retain(|_, members| !members.is_empty());
+                if let Some(channel_id) = state.channel_id.clone() {
+                    let name = state
+                        .display_name()
+                        .unwrap_or_else(|| state.user_id.clone());
+                    roster.entry(channel_id).or_default().push(VoiceMember {
+                        user_id: state.user_id.clone(),
+                        name,
+                        muted: state.is_muted(),
+                    });
+                }
             }
             Event::Typing {
                 channel_id,
@@ -999,6 +1048,7 @@ impl Rustcord {
         selected: bool,
         unread: usize,
         muted: bool,
+        openable: bool,
         prefix: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1024,11 +1074,13 @@ impl Rustcord {
             .when(unread > 0 && !selected, |this| {
                 this.text_color(rgb(TEXT)).font_weight(FontWeight::BOLD)
             })
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
-            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                this.select_channel(id.clone());
-            }))
+            .when(openable, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                        this.select_channel(id.clone());
+                    }))
+            })
             .child(prefix.unwrap_or_default())
             .child(div().flex_1().child(label))
             .when(unread > 0, |this| {
@@ -1125,9 +1177,35 @@ impl Rustcord {
                         selected,
                         unread,
                         muted,
+                        channel.is_text_like(),
                         prefix,
                         cx,
                     ));
+
+                    if channel.is_voice() {
+                        if let Some(members) = self
+                            .selected_guild
+                            .as_ref()
+                            .and_then(|guild_id| self.voice.get(guild_id))
+                            .and_then(|channels| channels.get(&channel.id))
+                        {
+                            for member in members {
+                                rows.push(
+                                    div()
+                                        .pl_6()
+                                        .pr_2()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(if member.muted {
+                                            format!("{} (muted)", member.name)
+                                        } else {
+                                            member.name.clone()
+                                        })
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -1140,6 +1218,7 @@ impl Rustcord {
                     selected,
                     unread,
                     false,
+                    true,
                     Some("@ ".to_string()),
                     cx,
                 ));

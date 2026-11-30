@@ -108,6 +108,15 @@ fn main() {
                     Event::ReactionRemoved { emoji, .. } => {
                         println!("reaction {} removed", emoji.label());
                     }
+                    Event::VoiceStates { guild_id, states } => {
+                        println!("voice roster for {guild_id}: {} states", states.len());
+                    }
+                    Event::VoiceStateUpdated(state) => {
+                        println!(
+                            "voice state: user {} -> channel {:?}",
+                            state.user_id, state.channel_id
+                        );
+                    }
                     Event::Error(err) => eprintln!("error: {err}"),
                     Event::Status(status) => println!("status: {status}"),
                     _ => {}

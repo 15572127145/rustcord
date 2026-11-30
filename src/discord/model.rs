@@ -254,6 +254,55 @@ impl Embed {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct GuildMember {
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub user: Option<User>,
+}
+
+impl GuildMember {
+    pub fn display_name(&self) -> Option<String> {
+        self.nick
+            .clone()
+            .filter(|nick| !nick.is_empty())
+            .or_else(|| self.user.as_ref().map(|user| user.display_name().to_string()))
+    }
+}
+
+/// One entry of `VOICE_STATE_UPDATE` or of a guild's `voice_states`. there is no
+/// audio here, it only says who sits in which voice channel.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VoiceState {
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub deaf: bool,
+    #[serde(default)]
+    pub member: Option<GuildMember>,
+}
+
+impl VoiceState {
+    pub fn display_name(&self) -> Option<String> {
+        self.member.as_ref().and_then(GuildMember::display_name)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.self_mute || self.mute
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Emoji {
     #[serde(default)]
     pub id: Option<String>,

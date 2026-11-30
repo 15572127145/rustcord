@@ -5,7 +5,7 @@ pub mod model;
 use async_channel::{Receiver, Sender};
 
 use api::Api;
-use model::{Channel, Emoji, Guild, Message, User};
+use model::{Channel, Emoji, Guild, Message, User, VoiceState};
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -50,6 +50,9 @@ pub enum Event {
     },
     ReactionsCleared { channel_id: String, message_id: String },
     Typing { channel_id: String, user_id: String },
+    /// full voice roster of a guild, from `GUILD_CREATE`
+    VoiceStates { guild_id: String, states: Vec<VoiceState> },
+    VoiceStateUpdated(VoiceState),
     Error(String),
     LoginFailed(String),
     Status(String),

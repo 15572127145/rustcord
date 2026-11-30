@@ -72,6 +72,10 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   channel on every event.
 - a command that has nothing to report (typing, reactions) returns `Ok(None)` from
   `handle_command` and sends no event.
+- voice is **state only**: `GUILD_CREATE` carries the initial `voice_states` roster and
+  `VOICE_STATE_UPDATE` patches it, which the ui keeps in `Rustcord::voice` and renders
+  under voice channel rows. there is no rtp/webrtc code and there shouldn't be without a
+  machine that can actually play audio to test on.
 
 ## ui notes
 
