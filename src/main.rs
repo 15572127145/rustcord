@@ -1141,7 +1141,8 @@ impl Rustcord {
         };
         self.replying_to = None;
         self.editing = Some((channel_id, message.id.clone()));
-        self.input = message.content.clone();
+        // an edit must not smuggle control chars into the field
+        self.input = format::typable(&message.content);
         self.cursor = self.input.len();
     }
 
@@ -1236,7 +1237,7 @@ impl Rustcord {
         if paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 // tokens are one long word; pasting replaces whatever is there
-                let token: String = text.split_whitespace().collect();
+                let token: String = format::typable(&text).split_whitespace().collect();
                 if !token.is_empty() {
                     self.token_input = token;
                 }
@@ -1264,6 +1265,8 @@ impl Rustcord {
     }
 
     fn insert_input(&mut self, text: &str) {
+        let text = format::typable(text);
+        let text = text.as_str();
         self.cursor = self.cursor.min(self.input.len());
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
@@ -1334,6 +1337,13 @@ impl Rustcord {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        if std::env::var_os("RUSTCORD_DEBUG_KEYS").is_some() {
+            eprintln!(
+                "key={:?} char={:?} mods=ctrl:{} shift:{}",
+                keystroke.key, keystroke.key_char, keystroke.modifiers.control,
+                keystroke.modifiers.shift
+            );
+        }
         let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key == "v";
 

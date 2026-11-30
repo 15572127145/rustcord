@@ -518,13 +518,13 @@ mod tests {
 
 /// Strips characters that must never reach an input field.
 ///
-/// gpui hands us `keystroke.key_char` verbatim, and on X11/wayland some chords
-/// (and input-method/compose events) yield C0/C1 control characters. `ctrl+l`
-/// arrives as `0x0c` and used to be inserted into the composer as a visible
-/// glyph. newlines are handled by the caller, tabs are kept.
+/// gpui hands us `keystroke.key_char` verbatim, and on x11/wayland some chords
+/// (ctrl+letter, and compose/input-method events) yield C0/C1 control
+/// characters. `ctrl+l` arrives as `0x0c`, which used to be inserted as a
+/// visible glyph. newline and tab are the only controls a field should hold.
 pub fn typable(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || *c == '\t')
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
 }
 
@@ -537,18 +537,24 @@ mod typable_tests {
         assert_eq!(typable("\u{c}"), "");
         assert_eq!(typable("\r"), "");
         assert_eq!(typable("\u{1b}"), "");
-        assert_eq!(typable("0c/0c0c\\"), "0c/0c0c\\");
+        assert_eq!(typable("\u{0}"), "");
     }
 
     #[test]
-    fn keeps_printable_text_and_tabs() {
+    fn keeps_newline_and_tab() {
+        assert_eq!(typable("a\nb"), "a\nb");
+        assert_eq!(typable("a\tb"), "a\tb");
+    }
+
+    #[test]
+    fn keeps_printable_text() {
         assert_eq!(typable("hi there"), "hi there");
         assert_eq!(typable("é"), "é");
-        assert_eq!(typable("a\tb"), "a\tb");
     }
 
     #[test]
     fn mixed_runs_keep_the_printable_part() {
         assert_eq!(typable("a\u{c}b"), "ab");
+        assert_eq!(typable("\u{c}\u{c}\u{c}"), "");
     }
 }
