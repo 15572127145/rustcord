@@ -19,7 +19,7 @@ use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use gpui::{
     AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, HighlightStyle,
     KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, StyledText, Window,
-    WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    ExternalPaths, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use rustcord::discord::{
     self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
@@ -868,6 +868,22 @@ impl Rustcord {
             Event::ForumThreads { channel_id, threads } => {
                 self.forum_threads.insert(channel_id, threads);
             }
+            Event::ForumPostCreated(thread) => {
+                let thread_id = thread.id.clone();
+                if let Some(guild_id) = self.selected_guild.clone() {
+                    self.threads
+                        .entry(guild_id)
+                        .or_default()
+                        .push(thread.clone());
+                    if let Some(parent) = thread.parent_id.clone() {
+                        self.forum_threads
+                            .entry(parent)
+                            .or_default()
+                            .push(thread.clone());
+                    }
+                    self.select_channel(thread_id);
+                }
+            }
             Event::Threads { guild_id, threads } => {
                 self.threads.insert(guild_id, threads);
             }
@@ -1347,6 +1363,26 @@ impl Rustcord {
         if self.search_open {
             self.run_search();
             return;
+        }
+        if let Some((forum_id, is_forum)) = self
+            .current_channel()
+            .map(|channel| (channel.id.clone(), channel.is_forum()))
+        {
+            if is_forum {
+                let content = self.input.trim().to_string();
+                if content.is_empty() {
+                    return;
+                }
+                let name: String = content.chars().take(48).collect();
+                self.input.clear();
+                self.cursor = 0;
+                self.send_command(Command::CreateForumPost {
+                    channel_id: forum_id,
+                    name,
+                    content,
+                });
+                return;
+            }
         }
         let content = self.input.trim().to_string();
         let Some(channel_id) = self.selected_channel.clone() else {
@@ -2148,7 +2184,17 @@ impl Rustcord {
                                 this.toggle_reaction(&target_id, key.clone(), reacted);
                             },
                         ))
-                        .child(emoji.label())
+                        .child(match emoji.id.as_deref() {
+                            Some(id) if !id.is_empty() => div()
+                                .child(
+                                    img(format!(
+                                        "https://cdn.discordapp.com/emojis/{id}.png?size=24"
+                                    ))
+                                    .size(px(16.)),
+                                )
+                                .into_any_element(),
+                            _ => div().child(emoji.label()).into_any_element(),
+                        })
                         .child(format!("{}", reaction.count))
                         .into_any_element(),
                 );
@@ -3017,6 +3063,7 @@ impl Rustcord {
                     .h_full()
                     .child(self.render_channel_header(channel_name, cx))
                     .child(self.render_forum_posts(&channel_id, cx))
+                    .child(self.render_composer(window, cx))
                     .into_any_element();
             }
         }
@@ -3309,6 +3356,19 @@ impl Rustcord {
 
         div()
             .p_3()
+            .on_drop::<ExternalPaths>(cx.listener(
+                |this, paths: &ExternalPaths, _window, _cx| {
+                    let Some(channel_id) = this.selected_channel.clone() else {
+                        return;
+                    };
+                    for path in paths.paths().iter().take(5) {
+                        this.send_command(Command::UploadFile {
+                            channel_id: channel_id.clone(),
+                            path: path.to_string_lossy().to_string(),
+                        });
+                    }
+                },
+            ))
             .child(
                 div()
                     .flex()

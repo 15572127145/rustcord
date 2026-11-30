@@ -82,8 +82,9 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
 - roles (`GUILD_CREATE.roles`), folders (`/users/@me/settings`), forum posts
   (`/channels/{id}/threads`) and rate-limit buckets all feed small maps on `Rustcord`.
   forums are read-only; posting a new forum post is not implemented.
-- uploads read a local path typed into the composer (`attach`), there is no file dialog.
-  the multipart call is in `api::upload_file`.
+- uploads read a local path typed into the composer (`attach`) or files dropped on the
+  composer (`on_drop::<ExternalPaths>`), there is no file dialog. the multipart call is in
+  `api::upload_file`. forum posts are created from the composer too.
 - `api.rs` tracks `X-RateLimit-*` per `METHOD path` bucket and a global pause; when adding
   a new request helper, go through `request`/`send` so it inherits that.
 - voice is **state only**: `GUILD_CREATE` carries the initial `voice_states` roster and

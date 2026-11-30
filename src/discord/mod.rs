@@ -23,6 +23,7 @@ pub enum Command {
     FetchUserSettings,
     FetchForumThreads(String),
     UploadFile { channel_id: String, path: String },
+    CreateForumPost { channel_id: String, name: String, content: String },
     AcceptFriend(String),
     RemoveFriend(String),
     OpenDm(String),
@@ -89,6 +90,7 @@ pub enum Event {
     GuildRoles { guild_id: String, roles: Vec<Role> },
     GuildFolders(Vec<GuildFolder>),
     ForumThreads { channel_id: String, threads: Vec<Channel> },
+    ForumPostCreated(Channel),
     Error(String),
     LoginFailed(String),
     Status(String),
@@ -230,6 +232,14 @@ async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
                     .collect(),
             ))
         }),
+        Command::CreateForumPost {
+            channel_id,
+            name,
+            content,
+        } => api
+            .create_forum_post(&channel_id, &name, &content)
+            .await
+            .map(|thread| Some(Event::ForumPostCreated(thread))),
         Command::UploadFile { channel_id, path } => api
             .upload_file(&channel_id, &path)
             .await

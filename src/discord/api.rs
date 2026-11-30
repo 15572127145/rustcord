@@ -304,6 +304,24 @@ impl Api {
             .unwrap_or_default())
     }
 
+    /// Creates a forum post (a thread with a starter message).
+    pub async fn create_forum_post(
+        &self,
+        channel_id: &str,
+        name: &str,
+        content: &str,
+    ) -> Result<Channel> {
+        self.send(
+            reqwest::Method::POST,
+            &format!("/channels/{channel_id}/threads"),
+            Some(json!({
+                "name": name,
+                "message": { "content": content },
+            })),
+        )
+        .await
+    }
+
     /// Guild folders + guild order live in the user settings blob.
     pub async fn user_settings(&self) -> Result<Vec<serde_json::Value>> {
         let response: serde_json::Value = self
