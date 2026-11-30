@@ -88,7 +88,8 @@ fn latest(list: &[Message]) -> &str {
     list.last().map(|message| message.timestamp.as_str()).unwrap_or("")
 }
 
-fn path() -> Option<PathBuf> {
+/// Directory holding the cache (and the opt-in debug log).
+pub fn cache_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -96,7 +97,11 @@ fn path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
     }?;
-    Some(base.join("rustcord").join("cache.json"))
+    Some(base.join("rustcord"))
+}
+
+fn path() -> Option<PathBuf> {
+    cache_dir().map(|dir| dir.join("cache.json"))
 }
 
 #[cfg(test)]

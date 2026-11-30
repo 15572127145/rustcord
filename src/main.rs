@@ -1144,6 +1144,7 @@ impl Rustcord {
         // an edit must not smuggle control chars into the field
         self.input = format::typable(&message.content);
         self.cursor = self.input.len();
+        self.trace_buffer("start_edit");
     }
 
     fn cancel_edit(&mut self) {
@@ -1290,12 +1291,47 @@ impl Rustcord {
         );
     }
 
+    /// Emits the composer buffer whenever it changes. any text that shows up
+    /// in the field without a matching lineage line came from somewhere we
+    /// haven't traced yet.
+    fn trace_buffer(&self, origin: &str) {
+        if std::env::var_os("RUSTCORD_DEBUG_KEYS").is_none() {
+            return;
+        }
+        let hex: String = self
+            .input
+            .chars()
+            .take(40)
+            .map(|c| format!("{:04x}", c as u32))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = format!(
+            "[buffer] {origin} len={} cursor={} [{hex}]",
+            self.input.len(),
+            self.cursor
+        );
+        eprintln!("{line}");
+        // also append to a file so it survives a closed terminal
+        if let Some(dir) = store::cache_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("debug.log"))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+
     fn insert_input(&mut self, text: &str) {
         let text = format::typable(text);
         let text = text.as_str();
         self.cursor = self.cursor.min(self.input.len());
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
+        self.trace_buffer("insert_input");
     }
 
     fn submit_friend_request(&mut self) {
