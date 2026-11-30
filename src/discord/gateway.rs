@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use super::Event;
-use super::model::{Emoji, GuildMember, Message, Presence, User, VoiceState};
+use super::model::{Channel, Emoji, GuildMember, Message, Presence, User, VoiceState};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -323,6 +323,29 @@ async fn connect_and_run(
                                         presences,
                                     })
                                     .await;
+                                // active threads come with the guild, not with /guilds/{id}/channels
+                                let threads: Vec<Channel> = data["threads"]
+                                    .as_array()
+                                    .map(|threads| {
+                                        threads
+                                            .iter()
+                                            .filter_map(|thread| {
+                                                serde_json::from_value::<Channel>(
+                                                    thread.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !threads.is_empty() {
+                                    let _ = events
+                                        .send(Event::Threads {
+                                            guild_id: guild_id.to_string(),
+                                            threads,
+                                        })
+                                        .await;
+                                }
                                 }
                             }
                             "PRESENCE_UPDATE" => {
@@ -370,6 +393,31 @@ async fn connect_and_run(
                                 {
                                     let _ = events
                                         .send(Event::VoiceStateUpdated(state))
+                                        .await;
+                                }
+                            }
+                            "THREAD_CREATE" | "THREAD_UPDATE" => {
+                                if let (Some(guild_id), Ok(thread)) = (
+                                    data["guild_id"].as_str(),
+                                    serde_json::from_value::<Channel>(data.clone()),
+                                ) {
+                                    let _ = events
+                                        .send(Event::ThreadUpserted {
+                                            guild_id: guild_id.to_string(),
+                                            thread,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "THREAD_DELETE" => {
+                                if let (Some(guild_id), Some(thread_id)) =
+                                    (data["guild_id"].as_str(), data["id"].as_str())
+                                {
+                                    let _ = events
+                                        .send(Event::ThreadRemoved {
+                                            guild_id: guild_id.to_string(),
+                                            thread_id: thread_id.to_string(),
+                                        })
                                         .await;
                                 }
                             }

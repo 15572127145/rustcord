@@ -219,6 +219,8 @@ struct Rustcord {
     /// channel id -> when we last acked it, so acks stay under the rate limit
     last_ack: HashMap<String, Instant>,
     friends: Vec<Relationship>,
+    /// guild id -> active threads, rendered under their parent channel
+    threads: HashMap<String, Vec<Channel>>,
     friends_view: bool,
     search_open: bool,
     search_results: Option<(String, Vec<Message>)>,
@@ -269,6 +271,7 @@ impl Rustcord {
             members: HashMap::new(),
             last_ack: HashMap::new(),
             friends: Vec::new(),
+            threads: HashMap::new(),
             friends_view: false,
             search_open: false,
             search_results: None,
@@ -339,6 +342,7 @@ impl Rustcord {
         self.last_ack.clear();
         self.fresh.clear();
         self.friends.clear();
+        self.threads.clear();
         self.friends_view = false;
         self.search_open = false;
         self.search_results = None;
@@ -795,6 +799,22 @@ impl Rustcord {
             }
             Event::SearchResults { query, messages } => {
                 self.search_results = Some((query, messages));
+            }
+            Event::Threads { guild_id, threads } => {
+                self.threads.insert(guild_id, threads);
+            }
+            Event::ThreadUpserted { guild_id, thread } => {
+                let list = self.threads.entry(guild_id).or_default();
+                if let Some(existing) = list.iter_mut().find(|item| item.id == thread.id) {
+                    *existing = thread;
+                } else {
+                    list.push(thread);
+                }
+            }
+            Event::ThreadRemoved { guild_id, thread_id } => {
+                if let Some(list) = self.threads.get_mut(&guild_id) {
+                    list.retain(|thread| thread.id != thread_id);
+                }
             }
             Event::Typing {
                 channel_id,
@@ -1268,11 +1288,14 @@ impl Rustcord {
 
     fn current_channel(&self) -> Option<&Channel> {
         let selected = self.selected_channel.as_ref()?;
-        if self.selected_guild.is_some() {
+        if let Some(guild_id) = self.selected_guild.as_ref() {
+            if let Some(channel) = self.channels.iter().find(|channel| &channel.id == selected) {
+                return Some(channel);
+            }
             return self
-                .channels
-                .iter()
-                .find(|channel| &channel.id == selected);
+                .threads
+                .get(guild_id)
+                .and_then(|threads| threads.iter().find(|thread| &thread.id == selected));
         }
         self.dms
             .iter()
@@ -1625,6 +1648,32 @@ impl Rustcord {
                         prefix,
                         cx,
                     ));
+
+                    if let Some(guild_id) = self.selected_guild.as_ref() {
+                        if let Some(threads) = self.threads.get(guild_id) {
+                            for thread in threads
+                                .iter()
+                                .filter(|thread| {
+                                    thread.parent_id.as_deref() == Some(channel.id.as_str())
+                                })
+                            {
+                                let selected =
+                                    self.selected_channel.as_deref() == Some(thread.id.as_str());
+                                let unread =
+                                    self.unread.get(&thread.id).copied().unwrap_or(0);
+                                rows.push(self.render_channel_row(
+                                    &thread.id,
+                                    thread.display_name(),
+                                    selected,
+                                    unread,
+                                    true,
+                                    true,
+                                    Some("└ ".to_string()),
+                                    cx,
+                                ));
+                            }
+                        }
+                    }
 
                     if channel.is_voice() {
                         if let Some(members) = self
