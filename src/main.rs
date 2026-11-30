@@ -1230,6 +1230,7 @@ impl Rustcord {
     }
 
     fn on_login_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        Self::trace_key("login", event);
         let keystroke = &event.keystroke;
         let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key == "v";
@@ -1264,6 +1265,31 @@ impl Rustcord {
         cx.notify();
     }
 
+
+    /// Opt-in trace for input bugs: RUSTCORD_DEBUG_KEYS=1.
+    /// logs what the platform actually handed us, including key repeat.
+    fn trace_key(which: &str, event: &KeyDownEvent) {
+        if std::env::var_os("RUSTCORD_DEBUG_KEYS").is_none() {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let chars: String = keystroke
+            .key_char
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .map(|c| format!("{:04x}", c as u32))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "[{which}] key={:?} held={} ctrl={} shift={} char=[{chars}]",
+            keystroke.key,
+            event.is_held,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+        );
+    }
+
     fn insert_input(&mut self, text: &str) {
         let text = format::typable(text);
         let text = text.as_str();
@@ -1287,6 +1313,7 @@ impl Rustcord {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        Self::trace_key("friend", event);
         let keystroke = &event.keystroke;
         let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key == "v";
@@ -1336,14 +1363,11 @@ impl Rustcord {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        Self::trace_key("composer", event);
         let keystroke = &event.keystroke;
-        if std::env::var_os("RUSTCORD_DEBUG_KEYS").is_some() {
-            eprintln!(
-                "key={:?} char={:?} mods=ctrl:{} shift:{}",
-                keystroke.key, keystroke.key_char, keystroke.modifiers.control,
-                keystroke.modifiers.shift
-            );
-        }
+        // auto-repeat re-delivers the same key many times a second; treating
+        // each one as a fresh character is how a field fills with garbage.
+        let repeat = event.is_held && keystroke.key_char.is_some();
         let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key == "v";
 
@@ -1398,12 +1422,12 @@ impl Rustcord {
                 "end" => self.cursor = self.input.len(),
                 "space" => self.insert_input(" "),
                 _ => {
+                    if repeat {
+                        return;
+                    }
                     if let Some(text) = keystroke.key_char.as_ref() {
                         if !keystroke.modifiers.control && !keystroke.modifiers.platform {
-                            let text = format::typable(text);
-                            if !text.is_empty() {
-                                self.insert_input(&text);
-                            }
+                            self.insert_input(text);
                         }
                     }
                 }
