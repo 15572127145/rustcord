@@ -289,6 +289,34 @@ impl GuildMember {
     }
 }
 
+/// One entry of `/users/@me/relationships`. `kind` is discord's number: 1
+/// friend, 2 blocked, 3 incoming request, 4 outgoing request.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Relationship {
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    pub user: User,
+}
+
+impl Relationship {
+    pub fn is_friend(&self) -> bool {
+        self.kind == 1
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.kind == 2
+    }
+
+    pub fn is_incoming(&self) -> bool {
+        self.kind == 3
+    }
+
+    pub fn is_outgoing(&self) -> bool {
+        self.kind == 4
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Presence {
     #[serde(default)]

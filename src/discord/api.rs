@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::model::{Channel, Guild, Message, User};
+use super::model::{Channel, Guild, Message, Relationship, User};
 
 const API_BASE: &str = "https://discord.com/api/v10";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -195,6 +195,81 @@ impl Api {
             reqwest::Method::DELETE,
             &format!("/channels/{channel_id}/messages/{message_id}"),
             None,
+        )
+        .await
+    }
+
+    pub async fn relationships(&self) -> Result<Vec<Relationship>> {
+        self.send(reqwest::Method::GET, "/users/@me/relationships", None)
+            .await
+    }
+
+    /// Accepts an incoming friend request.
+    pub async fn accept_friend(&self, user_id: &str) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::PUT,
+            &format!("/users/@me/relationships/{user_id}"),
+            Some(json!({ "type": 1 })),
+        )
+        .await
+    }
+
+    pub async fn remove_relationship(&self, user_id: &str) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::DELETE,
+            &format!("/users/@me/relationships/{user_id}"),
+            None,
+        )
+        .await
+    }
+
+    /// Opens (creating if needed) the dm channel with `user_id`.
+    pub async fn open_dm(&self, user_id: &str) -> Result<Channel> {
+        self.send(
+            reqwest::Method::POST,
+            "/users/@me/channels",
+            Some(json!({ "recipient_id": user_id })),
+        )
+        .await
+    }
+
+    async fn search(&self, path: &str, query: &str) -> Result<Vec<Message>> {
+        let response: serde_json::Value = self
+            .send(
+                reqwest::Method::GET,
+                &format!(
+                    "{path}?content={}&limit=25",
+                    encode_segment(query)
+                ),
+                None,
+            )
+            .await?;
+        let mut messages = Vec::new();
+        if let Some(groups) = response["messages"].as_array() {
+            for group in groups {
+                if let Some(group) = group.as_array() {
+                    for message in group {
+                        if let Ok(message) =
+                            serde_json::from_value::<Message>(message.clone())
+                        {
+                            messages.push(message);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    pub async fn search_guild(&self, guild_id: &str, query: &str) -> Result<Vec<Message>> {
+        self.search(&format!("/guilds/{guild_id}/messages/search"), query)
+            .await
+    }
+
+    pub async fn search_channel(&self, channel_id: &str, query: &str) -> Result<Vec<Message>> {
+        self.search(
+            &format!("/channels/{channel_id}/messages/search"),
+            query,
         )
         .await
     }

@@ -22,7 +22,7 @@ use gpui::{
 };
 use rustcord::discord::{
     self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
-    model::Message, model::User,
+    model::Message, model::Relationship, model::User,
 };
 
 const BG_MAIN: u32 = 0x313338;
@@ -217,6 +217,10 @@ struct Rustcord {
     members: HashMap<String, HashMap<String, MemberEntry>>,
     /// channel id -> when we last acked it, so acks stay under the rate limit
     last_ack: HashMap<String, Instant>,
+    friends: Vec<Relationship>,
+    friends_view: bool,
+    search_open: bool,
+    search_results: Option<(String, Vec<Message>)>,
     typing: HashMap<String, (String, Instant)>,
     selected_message: Option<String>,
     replying_to: Option<ReplyTarget>,
@@ -256,6 +260,10 @@ impl Rustcord {
             voice: HashMap::new(),
             members: HashMap::new(),
             last_ack: HashMap::new(),
+            friends: Vec::new(),
+            friends_view: false,
+            search_open: false,
+            search_results: None,
             typing: HashMap::new(),
             selected_message: None,
             replying_to: None,
@@ -302,6 +310,10 @@ impl Rustcord {
         self.voice.clear();
         self.members.clear();
         self.last_ack.clear();
+        self.friends.clear();
+        self.friends_view = false;
+        self.search_open = false;
+        self.search_results = None;
         self.login_open = true;
         self.connecting = true;
         self.login_error = None;
@@ -393,6 +405,7 @@ impl Rustcord {
                 self.loading = true;
                 self.send_command(Command::FetchGuilds);
                 self.send_command(Command::FetchPrivateChannels);
+                self.send_command(Command::FetchRelationships);
             }
             Event::Guilds(guilds) => {
                 self.guilds = guilds;
@@ -692,6 +705,25 @@ impl Rustcord {
                 }
             }
             Event::ChannelAcked { .. } => {}
+            Event::Relationships(relationships) => {
+                self.friends = relationships;
+            }
+            Event::RelationshipsChanged => {
+                self.send_command(Command::FetchRelationships);
+            }
+            Event::DmOpened(channel) => {
+                let channel_id = channel.id.clone();
+                if !self.dms.iter().any(|dm| dm.id == channel_id) {
+                    self.dms.push(channel);
+                }
+                self.selected_guild = None;
+                self.friends_view = false;
+                self.channels.clear();
+                self.select_channel(channel_id);
+            }
+            Event::SearchResults { query, messages } => {
+                self.search_results = Some((query, messages));
+            }
             Event::Typing {
                 channel_id,
                 user_id,
@@ -760,6 +792,9 @@ impl Rustcord {
             return;
         }
         self.selected_channel = Some(channel_id.clone());
+        self.friends_view = false;
+        self.search_open = false;
+        self.search_results = None;
         self.selected_message = None;
         self.replying_to = None;
         self.cancel_edit();
@@ -810,6 +845,9 @@ impl Rustcord {
             return;
         }
         self.selected_guild = Some(guild_id.clone());
+        self.friends_view = false;
+        self.search_open = false;
+        self.search_results = None;
         self.selected_channel = None;
         self.selected_message = None;
         self.replying_to = None;
@@ -819,10 +857,13 @@ impl Rustcord {
     }
 
     fn select_dms(&mut self) {
-        if self.selected_guild.is_none() {
+        if self.selected_guild.is_none() && !self.friends_view {
             return;
         }
         self.selected_guild = None;
+        self.friends_view = false;
+        self.search_open = false;
+        self.search_results = None;
         self.selected_channel = None;
         self.selected_message = None;
         self.replying_to = None;
@@ -947,6 +988,33 @@ impl Rustcord {
         });
     }
 
+    fn run_search(&mut self) {
+        let query = self.input.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let guild_id = self.selected_guild.clone();
+        let channel_id = if guild_id.is_none() {
+            self.selected_channel.clone()
+        } else {
+            None
+        };
+        self.input.clear();
+        self.cursor = 0;
+        self.send_command(Command::Search {
+            guild_id,
+            channel_id,
+            query,
+        });
+    }
+
+    fn toggle_search(&mut self) {
+        self.search_open = !self.search_open;
+        self.search_results = None;
+        self.input.clear();
+        self.cursor = 0;
+    }
+
     fn maybe_send_typing(&mut self) {
         if self.editing.is_some() {
             return;
@@ -1046,9 +1114,16 @@ impl Rustcord {
                     }
                 }
                 "escape" => {
-                    self.cancel_edit();
-                    self.replying_to = None;
-                    self.selected_message = None;
+                    if self.search_open {
+                        self.search_open = false;
+                        self.search_results = None;
+                        self.input.clear();
+                        self.cursor = 0;
+                    } else {
+                        self.cancel_edit();
+                        self.replying_to = None;
+                        self.selected_message = None;
+                    }
                     cx.notify();
                     return;
                 }
@@ -1082,6 +1157,10 @@ impl Rustcord {
     }
 
     fn send_input(&mut self) {
+        if self.search_open {
+            self.run_search();
+            return;
+        }
         let content = self.input.trim().to_string();
         let Some(channel_id) = self.selected_channel.clone() else {
             return;
@@ -1499,6 +1578,46 @@ impl Rustcord {
                 }
             }
         } else {
+            let pending = self.friends.iter().filter(|friend| friend.is_incoming()).count();
+            rows.push(
+                div()
+                    .id("friends-row")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_sm()
+                    .text_color(if self.friends_view {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(MUTED)
+                    })
+                    .when(self.friends_view, |this| this.bg(rgb(BG_HOVER)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, _cx| {
+                        this.friends_view = true;
+                        this.selected_channel = None;
+                        this.search_open = false;
+                        this.search_results = None;
+                    }))
+                    .child("friends")
+                    .when(pending > 0, |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_full()
+                                .bg(rgb(DANGER))
+                                .text_color(rgb(0xffffff))
+                                .text_xs()
+                                .child(format!("{pending}")),
+                        )
+                    })
+                    .into_any_element(),
+            );
             for channel in &self.dms {
                 let selected = self.selected_channel.as_deref() == Some(channel.id.as_str());
                 let unread = self.unread.get(&channel.id).copied().unwrap_or(0);
@@ -1982,6 +2101,387 @@ impl Rustcord {
         Some(bar.into_any_element())
     }
 
+    fn render_channel_header(
+        &self,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .h(px(48.))
+            .border_b_1()
+            .border_color(rgb(BG_RAIL))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .font_weight(FontWeight::BOLD)
+            .child(div().flex_1().child(title))
+            .child(
+                div()
+                    .id("search-toggle")
+                    .text_xs()
+                    .text_color(if self.search_open {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(MUTED)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                        this.toggle_search();
+                        cx.notify();
+                    }))
+                    .child("search"),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_results(
+        &self,
+        query: &str,
+        results: &[Message],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if results.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("no results")
+                    .into_any_element(),
+            );
+        }
+        for (index, message) in results.iter().enumerate() {
+            let channel_id = message.channel_id.clone();
+            let channel_name = self
+                .channels
+                .iter()
+                .chain(self.dms.iter())
+                .find(|channel| channel.id == channel_id)
+                .map(Channel::display_name)
+                .unwrap_or_else(|| "channel".to_string());
+            let body = preview(&message.content, 140);
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("search-{index}")))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap_1()
+                    .px_4()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2e3035)))
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, cx| {
+                            this.search_open = false;
+                            this.search_results = None;
+                            this.select_channel(channel_id.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(author_color(&message.author.id)))
+                                    .child(message.author.display_name().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("# {channel_name}")),
+                            )
+                            .child(div().text_color(rgb(MUTED)).child(message.short_time())),
+                    )
+                    .child(div().text_sm().text_color(rgb(TEXT)).child(body))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id("search-results")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_y_scroll()
+            .py_2()
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{} results for \"{query}\"", results.len())),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_friends_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let incoming: Vec<&Relationship> =
+            self.friends.iter().filter(|friend| friend.is_incoming()).collect();
+        let outgoing: Vec<&Relationship> =
+            self.friends.iter().filter(|friend| friend.is_outgoing()).collect();
+        let friends: Vec<&Relationship> = self
+            .friends
+            .iter()
+            .filter(|friend| friend.is_friend())
+            .collect();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        if !incoming.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(format!("incoming requests — {}", incoming.len()))
+                    .into_any_element(),
+            );
+            for relationship in incoming {
+                let user_id = relationship.user.id.clone();
+                let accept_id = user_id.clone();
+                let ignore_id = user_id.clone();
+                let avatar = div()
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(author_color(&relationship.user.id)))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xffffff));
+                let avatar = match relationship.user.avatar_url(64) {
+                    Some(url) => avatar.child(img(url).size(px(32.))),
+                    None => avatar.child(relationship.user.initials()),
+                };
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("request-{user_id}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(avatar)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .child(relationship.user.display_name().to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("accept-{user_id}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(ACCENT))
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(cx.listener(
+                                    move |this, _: &gpui::ClickEvent, _window, _cx| {
+                                        this.send_command(Command::AcceptFriend(
+                                            accept_id.clone(),
+                                        ));
+                                    },
+                                ))
+                                .child("accept"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ignore-{user_id}")))
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(DANGER)))
+                                .on_click(cx.listener(
+                                    move |this, _: &gpui::ClickEvent, _window, _cx| {
+                                        this.send_command(Command::RemoveFriend(
+                                            ignore_id.clone(),
+                                        ));
+                                    },
+                                ))
+                                .child("ignore"),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if !outgoing.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(format!("outgoing requests — {}", outgoing.len()))
+                    .into_any_element(),
+            );
+            for relationship in outgoing {
+                let user_id = relationship.user.id.clone();
+                let cancel_id = user_id.clone();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("outgoing-{user_id}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .child(relationship.user.display_name().to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cancel-{user_id}")))
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgb(DANGER)))
+                                .on_click(cx.listener(
+                                    move |this, _: &gpui::ClickEvent, _window, _cx| {
+                                        this.send_command(Command::RemoveFriend(
+                                            cancel_id.clone(),
+                                        ));
+                                    },
+                                ))
+                                .child("cancel"),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        rows.push(
+            div()
+                .px_4()
+                .pt_3()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(MUTED))
+                .child(format!("friends — {}", friends.len()))
+                .into_any_element(),
+        );
+        if friends.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("no friends yet")
+                    .into_any_element(),
+            );
+        }
+        for relationship in friends {
+            let user_id = relationship.user.id.clone();
+            let avatar = div()
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(author_color(&relationship.user.id)))
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff));
+            let avatar = match relationship.user.avatar_url(64) {
+                Some(url) => avatar.child(img(url).size(px(32.))),
+                None => avatar.child(relationship.user.initials()),
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("friend-{user_id}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2e3035)))
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, cx| {
+                            this.send_command(Command::OpenDm(user_id.clone()));
+                            cx.notify();
+                        },
+                    ))
+                    .child(avatar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(relationship.user.display_name().to_string()),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("message"))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .h(px(48.))
+                    .border_b_1()
+                    .border_color(rgb(BG_RAIL))
+                    .text_color(rgb(TEXT))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child("friends"),
+            )
+            .child(
+                div()
+                    .id("friends-list")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn render_members(&self) -> impl IntoElement {
         let guild_id = self.selected_guild.clone().unwrap_or_default();
         let mut entries: Vec<(String, String)> = self
@@ -2101,6 +2601,10 @@ impl Rustcord {
                 .into_any_element();
         }
 
+        if self.friends_view {
+            return self.render_friends_page(cx).into_any_element();
+        }
+
         let Some(channel_name) = self.current_channel_name() else {
             return div()
                 .flex()
@@ -2116,6 +2620,20 @@ impl Rustcord {
                 })
                 .into_any_element();
         };
+
+        if self.search_open {
+            if let Some((query, results)) = self.search_results.as_ref() {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .child(self.render_channel_header(channel_name, cx))
+                    .child(self.render_search_results(query, results, cx))
+                    .child(self.render_composer(window, cx))
+                    .into_any_element();
+            }
+        }
 
         let channel_id = self.selected_channel.clone().unwrap_or_default();
         let names = self.names_for(&channel_id);
@@ -2212,19 +2730,7 @@ impl Rustcord {
             .flex_col()
             .flex_1()
             .h_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .h(px(48.))
-                    .border_b_1()
-                    .border_color(rgb(BG_RAIL))
-                    .text_color(rgb(TEXT))
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .child(channel_name),
-            )
+            .child(self.render_channel_header(channel_name, cx))
             .child(
                 div()
                     .id("messages")
@@ -2256,7 +2762,11 @@ impl Rustcord {
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.input_focus.is_focused(window);
         let editing = self.editing.is_some();
-        let placeholder = if editing {
+        let placeholder = if self.search_open {
+            self.current_channel_name()
+                .map(|name| format!("search {name} — enter runs it, esc closes"))
+                .unwrap_or_else(|| "search — enter runs it, esc closes".to_string())
+        } else if editing {
             "editing message — enter saves, esc cancels".to_string()
         } else {
             self.current_channel_name()

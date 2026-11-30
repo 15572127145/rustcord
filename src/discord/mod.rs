@@ -5,7 +5,7 @@ pub mod model;
 use async_channel::{Receiver, Sender};
 
 use api::Api;
-use model::{Channel, Emoji, Guild, GuildMember, Message, Presence, User, VoiceState};
+use model::{Channel, Emoji, Guild, GuildMember, Message, Presence, Relationship, User, VoiceState};
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -19,6 +19,15 @@ pub enum Command {
     DeleteMessage { channel_id: String, message_id: String },
     SendTyping(String),
     AckChannel { channel_id: String, message_id: String },
+    FetchRelationships,
+    AcceptFriend(String),
+    RemoveFriend(String),
+    OpenDm(String),
+    Search {
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        query: String,
+    },
     AddReaction { channel_id: String, message_id: String, emoji: String },
     RemoveReaction { channel_id: String, message_id: String, emoji: String },
 }
@@ -66,6 +75,11 @@ pub enum Event {
     MemberRemoved { guild_id: String, user_id: String },
     /// the current channel was read up to `message_id`
     ChannelAcked { channel_id: String },
+    Relationships(Vec<Relationship>),
+    /// a friend request was accepted or a relationship removed; refetch
+    RelationshipsChanged,
+    DmOpened(Channel),
+    SearchResults { query: String, messages: Vec<Message> },
     Error(String),
     LoginFailed(String),
     Status(String),
@@ -199,6 +213,39 @@ async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
             .ack_message(&channel_id, &message_id)
             .await
             .map(|()| Some(Event::ChannelAcked { channel_id })),
+        Command::FetchRelationships => api
+            .relationships()
+            .await
+            .map(|relationships| Some(Event::Relationships(relationships))),
+        Command::AcceptFriend(user_id) => api
+            .accept_friend(&user_id)
+            .await
+            .map(|()| Some(Event::RelationshipsChanged)),
+        Command::RemoveFriend(user_id) => api
+            .remove_relationship(&user_id)
+            .await
+            .map(|()| Some(Event::RelationshipsChanged)),
+        Command::OpenDm(user_id) => api
+            .open_dm(&user_id)
+            .await
+            .map(|channel| Some(Event::DmOpened(channel))),
+        Command::Search {
+            guild_id,
+            channel_id,
+            query,
+        } => {
+            let result = match (guild_id, channel_id) {
+                (Some(guild_id), _) => api.search_guild(&guild_id, &query).await,
+                (None, Some(channel_id)) => api.search_channel(&channel_id, &query).await,
+                (None, None) => Ok(Vec::new()),
+            };
+            result.map(|messages| {
+                Some(Event::SearchResults {
+                    query,
+                    messages,
+                })
+            })
+        }
         Command::AddReaction {
             channel_id,
             message_id,
