@@ -10,9 +10,14 @@ yes this is slop, no i don't care
   picked up from `$DISCORD_TOKEN` / the token file on startup
 - sign out and paste a different token without restarting
 - server rail with your guilds plus a `DM` button
-- channel list per server, dm/group-dm list for dms
-- message history per channel, live updates over the discord gateway
-- sending messages, with local echo of what you sent
+- channel list grouped by category (voice and thread channels are listed but not openable),
+  dm/group-dm list for dms, unread badges
+- message history per channel with "load older", cached per channel, live updates over the
+  discord gateway (create/update/delete, typing, reactions)
+- markdown-ish rendering: bold/italic/strike/spoilers, inline and fenced code, quotes,
+  links, mentions, plus embeds and attachment listings
+- date dividers, author grouping, replies, edited markers, reaction chips
+- click a message for reply / edit / delete / react; type with a live typing indicator
 
 ## warning
 

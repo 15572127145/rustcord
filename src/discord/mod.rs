@@ -5,7 +5,7 @@ pub mod model;
 use async_channel::{Receiver, Sender};
 
 use api::Api;
-use model::{Channel, Guild, Message, User};
+use model::{Channel, Emoji, Guild, Message, User};
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -13,7 +13,13 @@ pub enum Command {
     FetchPrivateChannels,
     FetchChannels(String),
     FetchMessages { channel_id: String, limit: u32 },
-    SendMessage { channel_id: String, content: String },
+    FetchOlderMessages { channel_id: String, before: String, limit: u32 },
+    SendMessage { channel_id: String, content: String, reply_to: Option<String> },
+    EditMessage { channel_id: String, message_id: String, content: String },
+    DeleteMessage { channel_id: String, message_id: String },
+    SendTyping(String),
+    AddReaction { channel_id: String, message_id: String, emoji: String },
+    RemoveReaction { channel_id: String, message_id: String, emoji: String },
 }
 
 #[derive(Debug, Clone)]
@@ -22,9 +28,28 @@ pub enum Event {
     Guilds(Vec<Guild>),
     PrivateChannels(Vec<Channel>),
     Channels { guild_id: String, channels: Vec<Channel> },
+    ChannelsChanged { guild_id: String },
     Messages { channel_id: String, messages: Vec<Message> },
+    OlderMessages { channel_id: String, messages: Vec<Message> },
     MessageCreated(Message),
+    MessageUpdated(Message),
     MessageSent(Message),
+    MessageDeleted { channel_id: String, message_id: String },
+    MessagesDeleted { channel_id: String, message_ids: Vec<String> },
+    ReactionAdded {
+        channel_id: String,
+        message_id: String,
+        emoji: Emoji,
+        user_id: Option<String>,
+    },
+    ReactionRemoved {
+        channel_id: String,
+        message_id: String,
+        emoji: Emoji,
+        user_id: Option<String>,
+    },
+    ReactionsCleared { channel_id: String, message_id: String },
+    Typing { channel_id: String, user_id: String },
     Error(String),
     LoginFailed(String),
     Status(String),
@@ -89,26 +114,93 @@ pub fn spawn_worker(token: String, commands: Receiver<Command>, events: Sender<E
 }
 
 async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
-    let result = match command {
-        Command::FetchGuilds => api.guilds().await.map(Event::Guilds),
-        Command::FetchPrivateChannels => api.private_channels().await.map(Event::PrivateChannels),
+    let result: anyhow::Result<Option<Event>> = match command {
+        Command::FetchGuilds => api.guilds().await.map(|guilds| Some(Event::Guilds(guilds))),
+        Command::FetchPrivateChannels => api
+            .private_channels()
+            .await
+            .map(|channels| Some(Event::PrivateChannels(channels))),
         Command::FetchChannels(guild_id) => api
             .guild_channels(&guild_id)
             .await
-            .map(|channels| Event::Channels { guild_id, channels }),
-        Command::FetchMessages { channel_id, limit } => api
-            .messages(&channel_id, limit)
+            .map(|channels| Some(Event::Channels { guild_id, channels })),
+        Command::FetchMessages { channel_id, limit } => {
+            api.messages(&channel_id, limit)
+                .await
+                .map(|messages| {
+                    Some(Event::Messages {
+                        channel_id,
+                        messages,
+                    })
+                })
+        }
+        Command::FetchOlderMessages {
+            channel_id,
+            before,
+            limit,
+        } => api
+            .messages_before(&channel_id, &before, limit)
             .await
-            .map(|messages| Event::Messages {
-                channel_id,
-                messages,
+            .map(|messages| {
+                Some(Event::OlderMessages {
+                    channel_id,
+                    messages,
+                })
             }),
-        Command::SendMessage { channel_id, content } => api
-            .send_message(&channel_id, &content)
+        Command::SendMessage {
+            channel_id,
+            content,
+            reply_to,
+        } => api
+            .send_message(&channel_id, &content, reply_to.as_deref())
             .await
-            .map(Event::MessageSent),
+            .map(|message| Some(Event::MessageSent(message))),
+        Command::EditMessage {
+            channel_id,
+            message_id,
+            content,
+        } => api
+            .edit_message(&channel_id, &message_id, &content)
+            .await
+            .map(|message| Some(Event::MessageUpdated(message))),
+        Command::DeleteMessage {
+            channel_id,
+            message_id,
+        } => api
+            .delete_message(&channel_id, &message_id)
+            .await
+            .map(|()| {
+                Some(Event::MessageDeleted {
+                    channel_id,
+                    message_id,
+                })
+            }),
+        Command::SendTyping(channel_id) => api.send_typing(&channel_id).await.map(|()| None),
+        Command::AddReaction {
+            channel_id,
+            message_id,
+            emoji,
+        } => api
+            .add_reaction(&channel_id, &message_id, &emoji)
+            .await
+            .map(|()| None),
+        Command::RemoveReaction {
+            channel_id,
+            message_id,
+            emoji,
+        } => api
+            .remove_reaction(&channel_id, &message_id, &emoji)
+            .await
+            .map(|()| None),
     };
 
-    let event = result.unwrap_or_else(|err| Event::Error(err.to_string()));
-    let _ = events.send(event).await;
+    match result {
+        Ok(Some(event)) => {
+            let _ = events.send(event).await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let _ = events.send(Event::Error(err.to_string())).await;
+        }
+    }
 }

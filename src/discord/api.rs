@@ -29,12 +29,12 @@ impl Api {
         }
     }
 
-    async fn send<T: DeserializeOwned>(
+    async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
-    ) -> Result<T> {
+    ) -> Result<String> {
         for attempt in 1..=MAX_ATTEMPTS {
             let mut request = self
                 .http
@@ -65,10 +65,29 @@ impl Api {
                 bail!("discord returned {status}: {}", truncate(&text, 300));
             }
 
-            return serde_json::from_str(&text)
-                .with_context(|| format!("failed to parse response: {}", truncate(&text, 300)));
+            return Ok(text);
         }
         unreachable!("retry loop always returns")
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let text = self.request(method, path, body).await?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse response: {}", truncate(&text, 300)))
+    }
+
+    async fn send_unit(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<()> {
+        self.request(method, path, body).await.map(|_| ())
     }
 
     pub async fn current_user(&self) -> Result<User> {
@@ -100,10 +119,34 @@ impl Api {
 
     /// Returns messages in chronological order (oldest first).
     pub async fn messages(&self, channel_id: &str, limit: u32) -> Result<Vec<Message>> {
+        self.messages_page(channel_id, limit, None).await
+    }
+
+    /// One page of history ending before `before`, oldest first.
+    pub async fn messages_before(
+        &self,
+        channel_id: &str,
+        before: &str,
+        limit: u32,
+    ) -> Result<Vec<Message>> {
+        self.messages_page(channel_id, limit, Some(before)).await
+    }
+
+    async fn messages_page(
+        &self,
+        channel_id: &str,
+        limit: u32,
+        before: Option<&str>,
+    ) -> Result<Vec<Message>> {
+        let mut query = format!("?limit={limit}");
+        if let Some(before) = before {
+            query.push_str("&before=");
+            query.push_str(&encode_segment(before));
+        }
         let mut messages: Vec<Message> = self
             .send(
                 reqwest::Method::GET,
-                &format!("/channels/{channel_id}/messages?limit={limit}"),
+                &format!("/channels/{channel_id}/messages{query}"),
                 None,
             )
             .await?;
@@ -111,11 +154,90 @@ impl Api {
         Ok(messages)
     }
 
-    pub async fn send_message(&self, channel_id: &str, content: &str) -> Result<Message> {
+    pub async fn send_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Message> {
+        let mut body = json!({ "content": content, "tts": false });
+        if let Some(reply_to) = reply_to {
+            body["message_reference"] = json!({
+                "message_id": reply_to,
+                "channel_id": channel_id,
+                "fail_if_not_exists": false,
+            });
+        }
         self.send(
             reqwest::Method::POST,
             &format!("/channels/{channel_id}/messages"),
-            Some(json!({ "content": content, "tts": false })),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<Message> {
+        self.send(
+            reqwest::Method::PATCH,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            Some(json!({ "content": content })),
+        )
+        .await
+    }
+
+    pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::DELETE,
+            &format!("/channels/{channel_id}/messages/{message_id}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_typing(&self, channel_id: &str) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::POST,
+            &format!("/channels/{channel_id}/typing"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::PUT,
+            &format!(
+                "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                encode_segment(emoji)
+            ),
+            None,
+        )
+        .await
+    }
+
+    pub async fn remove_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::DELETE,
+            &format!(
+                "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                encode_segment(emoji)
+            ),
+            None,
         )
         .await
     }
@@ -126,4 +248,19 @@ fn truncate(text: &str, max: usize) -> &str {
         Some((idx, _)) => &text[..idx],
         None => text,
     }
+}
+
+/// Percent-encodes a path segment, keeping the characters discord uses for
+/// custom emoji (`name:id`) intact.
+fn encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }

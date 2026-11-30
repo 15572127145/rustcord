@@ -7,38 +7,72 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use super::Event;
-use super::model::{Message, User};
+use super::model::{Emoji, Message, User};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const MAX_BACKOFF_SECS: u64 = 30;
 
-/// Keeps a gateway connection alive forever, reconnecting with exponential
-/// backoff and forwarding dispatch events to the UI.
+/// A resumable gateway session. keeping the id lets a reconnect replay the
+/// events missed while the socket was down instead of re-identifying and
+/// refetching everything.
+#[derive(Debug, Default)]
+struct Session {
+    id: String,
+    resume_url: Option<String>,
+}
+
+/// Keeps a gateway connection alive forever, resuming the session when it can
+/// and forwarding dispatch events to the UI.
 pub async fn run(token: String, events: Sender<Event>) {
-    let mut backoff = 1;
+    let mut session: Option<Session> = None;
+    let mut sequence: Option<i64> = None;
+    let mut backoff = 1u64;
+
     loop {
-        match connect_and_run(&token, &events).await {
-            Ok(()) => {
-                backoff = 1;
-                let _ = events.send(Event::Status("gateway reconnecting".into())).await;
-            }
-            Err(err) => {
-                let _ = events
-                    .send(Event::Status(format!("gateway disconnected: {err:#}")))
-                    .await;
-            }
+        let mut immediate = false;
+        let result = connect_and_run(
+            &token,
+            &events,
+            &mut session,
+            &mut sequence,
+            &mut backoff,
+            &mut immediate,
+        )
+        .await;
+
+        if let Err(err) = result {
+            let _ = events
+                .send(Event::Status(format!("gateway: {err:#}")))
+                .await;
         }
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+
+        if immediate {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+        }
     }
 }
 
-async fn connect_and_run(token: &str, events: &Sender<Event>) -> Result<()> {
-    let (mut socket, _) = connect_async(GATEWAY_URL)
+async fn connect_and_run(
+    token: &str,
+    events: &Sender<Event>,
+    session: &mut Option<Session>,
+    sequence: &mut Option<i64>,
+    backoff: &mut u64,
+    immediate: &mut bool,
+) -> Result<()> {
+    let url = session
+        .as_ref()
+        .and_then(|session| session.resume_url.as_deref())
+        .map(|base| format!("{}/?v=10&encoding=json", base.trim_end_matches('/')))
+        .unwrap_or_else(|| GATEWAY_URL.to_string());
+
+    let (mut socket, _) = connect_async(&url)
         .await
         .context("could not reach the discord gateway")?;
 
-    let mut sequence: Option<i64> = None;
     let mut heartbeat_interval: Option<Duration> = None;
     let mut next_heartbeat: Option<tokio::time::Instant> = None;
 
@@ -61,7 +95,7 @@ async fn connect_and_run(token: &str, events: &Sender<Event>) -> Result<()> {
                 let payload: Value = serde_json::from_str(text.as_str())
                     .context("invalid gateway payload")?;
                 if let Some(s) = payload.get("s").and_then(Value::as_i64) {
-                    sequence = Some(s);
+                    *sequence = Some(s);
                 }
 
                 match payload.get("op").and_then(Value::as_u64) {
@@ -73,60 +107,72 @@ async fn connect_and_run(token: &str, events: &Sender<Event>) -> Result<()> {
                         heartbeat_interval = Some(interval);
                         next_heartbeat = Some(tokio::time::Instant::now() + interval);
 
-                        let identify = json!({
-                            "op": 2,
-                            "d": {
-                                "token": token,
-                                "capabilities": 16_381,
-                                "properties": {
-                                    "os": "Linux",
-                                    "browser": "Chrome",
-                                    "device": "",
-                                    "system_locale": "en-US",
-                                    "browser_user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                    "browser_version": "131.0.0.0",
-                                    "os_version": "",
-                                    "referrer": "",
-                                    "referring_domain": "",
-                                    "referrer_current": "",
-                                    "referring_domain_current": "",
-                                    "release_channel": "stable",
-                                    "client_build_number": 350_000,
-                                    "client_event_source": null
-                                },
-                                "presence": {
-                                    "status": "online",
-                                    "since": 0,
-                                    "activities": [],
-                                    "afk": false
-                                },
-                                "compress": false
-                            }
-                        });
-                        socket
-                            .send(WsMessage::text(identify.to_string()))
-                            .await
-                            .context("failed to send identify")?;
+                        if let Some(existing) = session.as_ref() {
+                            let resume = json!({
+                                "op": 6,
+                                "d": {
+                                    "token": token,
+                                    "session_id": existing.id,
+                                    "seq": sequence.unwrap_or(0),
+                                }
+                            });
+                            socket
+                                .send(WsMessage::text(resume.to_string()))
+                                .await
+                                .context("failed to send resume")?;
+                        } else {
+                            socket
+                                .send(WsMessage::text(identify_payload(token).to_string()))
+                                .await
+                                .context("failed to send identify")?;
+                        }
                     }
                     Some(11) => {}
                     Some(1) => {
-                        send_heartbeat(&mut socket, sequence).await?;
+                        send_heartbeat(&mut socket, *sequence).await?;
                         if let Some(interval) = heartbeat_interval {
                             next_heartbeat = Some(tokio::time::Instant::now() + interval);
                         }
                     }
-                    Some(7) => return Ok(()),
-                    Some(9) => return Err(anyhow::anyhow!("gateway rejected the session")),
+                    Some(7) => {
+                        *immediate = true;
+                        return Ok(());
+                    }
+                    Some(9) => {
+                        // false means the session is gone, true means try resuming again
+                        let resumable = payload["d"].as_bool().unwrap_or(false);
+                        if !resumable {
+                            *session = None;
+                            *sequence = None;
+                        }
+                        *immediate = true;
+                        return Ok(());
+                    }
                     Some(0) => {
                         let event_name = payload["t"].as_str().unwrap_or_default();
+                        let data = &payload["d"];
+
                         match event_name {
                             "READY" => {
-                                if let Ok(user) = serde_json::from_value::<User>(payload["d"]["user"].clone()) {
+                                if let Some(id) = data["session_id"].as_str() {
+                                    *session = Some(Session {
+                                        id: id.to_string(),
+                                        resume_url: data["resume_gateway_url"]
+                                            .as_str()
+                                            .map(str::to_string),
+                                    });
+                                }
+                                *backoff = 1;
+                                if let Ok(user) = serde_json::from_value::<User>(data["user"].clone()) {
                                     let _ = events.send(Event::Ready(user)).await;
                                 }
                             }
+                            "RESUMED" => {
+                                *backoff = 1;
+                                let _ = events.send(Event::Status("gateway resumed".into())).await;
+                            }
                             "MESSAGE_CREATE" => {
-                                match serde_json::from_value::<Message>(payload["d"].clone()) {
+                                match serde_json::from_value::<Message>(data.clone()) {
                                     Ok(message) => {
                                         let _ = events.send(Event::MessageCreated(message)).await;
                                     }
@@ -135,6 +181,102 @@ async fn connect_and_run(token: &str, events: &Sender<Event>) -> Result<()> {
                                             .send(Event::Status(format!("bad message payload: {err}")))
                                             .await;
                                     }
+                                }
+                            }
+                            "MESSAGE_UPDATE" => {
+                                // updates can be partial (embeds only), those are skipped
+                                if let Ok(message) = serde_json::from_value::<Message>(data.clone()) {
+                                    let _ = events.send(Event::MessageUpdated(message)).await;
+                                }
+                            }
+                            "MESSAGE_DELETE" => {
+                                if let (Some(channel_id), Some(message_id)) = (
+                                    data["channel_id"].as_str(),
+                                    data["id"].as_str(),
+                                ) {
+                                    let _ = events
+                                        .send(Event::MessageDeleted {
+                                            channel_id: channel_id.to_string(),
+                                            message_id: message_id.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            "MESSAGE_DELETE_BULK" => {
+                                if let Some(channel_id) = data["channel_id"].as_str() {
+                                    let ids = data["ids"]
+                                        .as_array()
+                                        .map(|ids| {
+                                            ids.iter()
+                                                .filter_map(|id| id.as_str().map(str::to_string))
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    let _ = events
+                                        .send(Event::MessagesDeleted {
+                                            channel_id: channel_id.to_string(),
+                                            message_ids: ids,
+                                        })
+                                        .await;
+                                }
+                            }
+                            "TYPING_START" => {
+                                if let (Some(channel_id), Some(user_id)) = (
+                                    data["channel_id"].as_str(),
+                                    data["user_id"].as_str(),
+                                ) {
+                                    let _ = events
+                                        .send(Event::Typing {
+                                            channel_id: channel_id.to_string(),
+                                            user_id: user_id.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" => {
+                                if let (Some(channel_id), Some(message_id), Ok(emoji)) = (
+                                    data["channel_id"].as_str(),
+                                    data["message_id"].as_str(),
+                                    serde_json::from_value::<Emoji>(data["emoji"].clone()),
+                                ) {
+                                    let event = if event_name.ends_with("ADD") {
+                                        Event::ReactionAdded {
+                                            channel_id: channel_id.to_string(),
+                                            message_id: message_id.to_string(),
+                                            emoji,
+                                            user_id: data["user_id"].as_str().map(str::to_string),
+                                        }
+                                    } else {
+                                        Event::ReactionRemoved {
+                                            channel_id: channel_id.to_string(),
+                                            message_id: message_id.to_string(),
+                                            emoji,
+                                            user_id: data["user_id"].as_str().map(str::to_string),
+                                        }
+                                    };
+                                    let _ = events.send(event).await;
+                                }
+                            }
+                            "MESSAGE_REACTION_REMOVE_ALL" => {
+                                if let (Some(channel_id), Some(message_id)) = (
+                                    data["channel_id"].as_str(),
+                                    data["message_id"].as_str(),
+                                ) {
+                                    let _ = events
+                                        .send(Event::ReactionsCleared {
+                                            channel_id: channel_id.to_string(),
+                                            message_id: message_id.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" => {
+                                if let Some(guild_id) = data["guild_id"].as_str() {
+                                    let _ = events
+                                        .send(Event::ChannelsChanged {
+                                            guild_id: guild_id.to_string(),
+                                        })
+                                        .await;
                                 }
                             }
                             _ => {}
@@ -146,13 +288,46 @@ async fn connect_and_run(token: &str, events: &Sender<Event>) -> Result<()> {
             _ = tokio::time::sleep_until(next_heartbeat.unwrap_or_else(tokio::time::Instant::now)),
                 if next_heartbeat.is_some() =>
             {
-                send_heartbeat(&mut socket, sequence).await?;
+                send_heartbeat(&mut socket, *sequence).await?;
                 if let Some(interval) = heartbeat_interval {
                     next_heartbeat = Some(tokio::time::Instant::now() + interval);
                 }
             }
         }
     }
+}
+
+fn identify_payload(token: &str) -> Value {
+    json!({
+        "op": 2,
+        "d": {
+            "token": token,
+            "capabilities": 16_381,
+            "properties": {
+                "os": "Linux",
+                "browser": "Chrome",
+                "device": "",
+                "system_locale": "en-US",
+                "browser_user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "browser_version": "131.0.0.0",
+                "os_version": "",
+                "referrer": "",
+                "referring_domain": "",
+                "referrer_current": "",
+                "referring_domain_current": "",
+                "release_channel": "stable",
+                "client_build_number": 350_000,
+                "client_event_source": null
+            },
+            "presence": {
+                "status": "online",
+                "since": 0,
+                "activities": [],
+                "afk": false
+            },
+            "compress": false
+        }
+    })
 }
 
 async fn send_heartbeat<S>(socket: &mut S, sequence: Option<i64>) -> Result<()>

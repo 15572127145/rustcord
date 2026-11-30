@@ -1,33 +1,71 @@
 // no console window behind the ui on windows
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod format;
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
 use async_channel::Sender;
+use format::Names;
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Render,
-    ScrollHandle, SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
+    AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, Render, ScrollHandle, SharedString, StyledText, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
-use rustcord::discord::{self, Command, Event, model::Channel, model::Guild, model::Message, model::User};
+use rustcord::discord::{
+    self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
+    model::Message, model::User,
+};
 
 const BG_MAIN: u32 = 0x313338;
 const BG_SIDEBAR: u32 = 0x2b2d31;
 const BG_RAIL: u32 = 0x1e1f22;
 const BG_INPUT: u32 = 0x383a40;
 const BG_HOVER: u32 = 0x3f4147;
+const BG_EMBED: u32 = 0x2b2d31;
 const ACCENT: u32 = 0x5865f2;
 const TEXT: u32 = 0xdbdee1;
 const MUTED: u32 = 0x949ba4;
 const DANGER: u32 = 0xf23f43;
+const LINK: u32 = 0x00a8fc;
 
 const AUTHOR_COLORS: [u32; 8] = [
     0xf23f43, 0xf0b232, 0x23a55a, 0x00a8fc, 0x5865f2, 0xeb459e, 0x9b59b6, 0xe67e22,
 ];
+
+const TYPING_TIMEOUT: Duration = Duration::from_secs(8);
+const TYPING_THROTTLE: Duration = Duration::from_secs(8);
+const HISTORY_PAGE: u32 = 50;
 
 fn author_color(id: &str) -> u32 {
     let hash = id
         .bytes()
         .fold(0u32, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as u32));
     AUTHOR_COLORS[hash as usize % AUTHOR_COLORS.len()]
+}
+
+fn push_unique(messages: &mut Vec<Message>, message: Message) {
+    if messages.iter().any(|existing| existing.id == message.id) {
+        return;
+    }
+    messages.push(message);
+}
+
+fn preview(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= max {
+        return text;
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+struct ReplyTarget {
+    message_id: String,
+    author: String,
+    preview: String,
 }
 
 struct Rustcord {
@@ -37,7 +75,13 @@ struct Rustcord {
     channels: Vec<Channel>,
     selected_guild: Option<String>,
     selected_channel: Option<String>,
-    messages: Vec<Message>,
+    messages: HashMap<String, Vec<Message>>,
+    unread: HashMap<String, usize>,
+    typing: HashMap<String, (String, Instant)>,
+    selected_message: Option<String>,
+    replying_to: Option<ReplyTarget>,
+    editing: Option<(String, String)>,
+    last_typing: Instant,
     input: String,
     input_focus: FocusHandle,
     messages_scroll: ScrollHandle,
@@ -65,7 +109,13 @@ impl Rustcord {
             channels: Vec::new(),
             selected_guild: None,
             selected_channel: None,
-            messages: Vec::new(),
+            messages: HashMap::new(),
+            unread: HashMap::new(),
+            typing: HashMap::new(),
+            selected_message: None,
+            replying_to: None,
+            editing: None,
+            last_typing: Instant::now() - TYPING_THROTTLE,
             input: String::new(),
             input_focus,
             messages_scroll: ScrollHandle::new(),
@@ -154,6 +204,11 @@ impl Rustcord {
         self.selected_guild = None;
         self.selected_channel = None;
         self.messages.clear();
+        self.unread.clear();
+        self.typing.clear();
+        self.selected_message = None;
+        self.replying_to = None;
+        self.editing = None;
         self.input.clear();
         self.token_input.clear();
         self.login_open = true;
@@ -192,7 +247,7 @@ impl Rustcord {
             }
             Event::PrivateChannels(channels) => {
                 self.dms = channels;
-                if self.selected_channel.is_none() {
+                if self.selected_guild.is_none() && self.selected_channel.is_none() {
                     if let Some(first) = self.dms.first() {
                         self.select_channel(first.id.clone());
                     }
@@ -201,35 +256,205 @@ impl Rustcord {
             Event::Channels { guild_id, channels } => {
                 if self.selected_guild.as_deref() == Some(guild_id.as_str()) {
                     self.channels = channels;
-                    if let Some(first) = self
-                        .channels
-                        .iter()
-                        .find(|channel| channel.is_text_like())
-                    {
-                        self.select_channel(first.id.clone());
+                    if self.selected_channel.is_none() {
+                        if let Some(first) = self
+                            .channels
+                            .iter()
+                            .find(|channel| channel.is_text_like())
+                        {
+                            self.select_channel(first.id.clone());
+                        }
                     }
+                }
+            }
+            Event::ChannelsChanged { guild_id } => {
+                if self.selected_guild.as_deref() == Some(guild_id.as_str()) {
+                    self.send_command(Command::FetchChannels(guild_id));
                 }
             }
             Event::Messages {
                 channel_id,
                 messages,
             } => {
-                if self.selected_channel.as_deref() == Some(channel_id.as_str()) {
-                    self.messages = messages;
+                let selected = self.selected_channel.as_deref() == Some(channel_id.as_str());
+                self.messages.insert(channel_id.clone(), messages);
+                self.unread.remove(&channel_id);
+                if selected {
                     self.messages_scroll.scroll_to_bottom();
                 }
             }
+            Event::OlderMessages {
+                channel_id,
+                messages,
+            } => {
+                let existing = self.messages.entry(channel_id).or_default();
+                let mut seen: HashSet<String> =
+                    existing.iter().map(|message| message.id.clone()).collect();
+                let mut older: Vec<Message> = messages
+                    .into_iter()
+                    .filter(|message| seen.insert(message.id.clone()))
+                    .collect();
+                older.append(existing);
+                *existing = older;
+            }
             Event::MessageCreated(message) => {
-                if self.selected_channel.as_deref() == Some(message.channel_id.as_str()) {
-                    self.push_message(message);
+                let channel_id = message.channel_id.clone();
+                let selected = self.selected_channel.as_deref() == Some(channel_id.as_str());
+                let mine = self
+                    .user
+                    .as_ref()
+                    .map(|user| user.id == message.author.id)
+                    .unwrap_or(false);
+
+                // only grow a cache that was already loaded; an unloaded channel
+                // gets its history (including this message) on first open
+                if self.messages.contains_key(&channel_id) {
+                    if let Some(messages) = self.messages.get_mut(&channel_id) {
+                        push_unique(messages, message);
+                    }
+                } else if selected {
+                    self.messages.insert(channel_id.clone(), vec![message]);
+                }
+
+                if selected {
                     self.messages_scroll.scroll_to_bottom();
+                } else if !mine {
+                    *self.unread.entry(channel_id).or_default() += 1;
                 }
             }
             Event::MessageSent(message) => {
-                if self.selected_channel.as_deref() == Some(message.channel_id.as_str()) {
-                    self.push_message(message);
+                let channel_id = message.channel_id.clone();
+                let selected = self.selected_channel.as_deref() == Some(channel_id.as_str());
+                let entry = self.messages.entry(channel_id).or_default();
+                push_unique(entry, message);
+                if selected {
                     self.messages_scroll.scroll_to_bottom();
                 }
+            }
+            Event::MessageUpdated(message) => {
+                if let Some(messages) = self.messages.get_mut(&message.channel_id) {
+                    if let Some(existing) = messages
+                        .iter_mut()
+                        .find(|existing| existing.id == message.id)
+                    {
+                        *existing = message;
+                    }
+                }
+            }
+            Event::MessageDeleted {
+                channel_id,
+                message_id,
+            } => {
+                if let Some(messages) = self.messages.get_mut(&channel_id) {
+                    messages.retain(|message| message.id != message_id);
+                }
+                if self.selected_message.as_deref() == Some(message_id.as_str()) {
+                    self.selected_message = None;
+                }
+                if self
+                    .replying_to
+                    .as_ref()
+                    .map(|target| target.message_id.as_str())
+                    == Some(message_id.as_str())
+                {
+                    self.replying_to = None;
+                }
+                if self
+                    .editing
+                    .as_ref()
+                    .map(|(_, id)| id.as_str())
+                    == Some(message_id.as_str())
+                {
+                    self.editing = None;
+                    self.input.clear();
+                }
+            }
+            Event::MessagesDeleted {
+                channel_id,
+                message_ids,
+            } => {
+                if let Some(messages) = self.messages.get_mut(&channel_id) {
+                    messages.retain(|message| !message_ids.contains(&message.id));
+                }
+            }
+            Event::ReactionAdded {
+                channel_id,
+                message_id,
+                emoji,
+                user_id,
+            } => {
+                let mine =
+                    user_id.as_deref() == self.user.as_ref().map(|user| user.id.as_str());
+                let key = emoji.key();
+                self.update_message(&channel_id, &message_id, |message| {
+                    message.apply_reaction(&emoji, true);
+                    if mine {
+                        if let Some(reaction) = message
+                            .reactions
+                            .iter_mut()
+                            .find(|reaction| reaction.emoji.key() == key)
+                        {
+                            reaction.reacted = true;
+                        }
+                    }
+                });
+            }
+            Event::ReactionRemoved {
+                channel_id,
+                message_id,
+                emoji,
+                user_id,
+            } => {
+                let mine =
+                    user_id.as_deref() == self.user.as_ref().map(|user| user.id.as_str());
+                let key = emoji.key();
+                self.update_message(&channel_id, &message_id, |message| {
+                    message.apply_reaction(&emoji, false);
+                    if mine {
+                        if let Some(reaction) = message
+                            .reactions
+                            .iter_mut()
+                            .find(|reaction| reaction.emoji.key() == key)
+                        {
+                            reaction.reacted = false;
+                        }
+                    }
+                });
+            }
+            Event::ReactionsCleared {
+                channel_id,
+                message_id,
+            } => {
+                self.update_message(&channel_id, &message_id, |message| {
+                    message.reactions.clear();
+                });
+            }
+            Event::Typing {
+                channel_id,
+                user_id,
+            } => {
+                if self.user.as_ref().map(|user| user.id.as_str()) == Some(user_id.as_str()) {
+                    return;
+                }
+                let name = self
+                    .messages
+                    .get(&channel_id)
+                    .and_then(|messages| {
+                        messages
+                            .iter()
+                            .rev()
+                            .find(|message| message.author.id == user_id)
+                            .map(|message| message.author.display_name().to_string())
+                    })
+                    .or_else(|| {
+                        self.dms
+                            .iter()
+                            .flat_map(|channel| channel.recipients.iter())
+                            .find(|user| user.id == user_id)
+                            .map(|user| user.display_name().to_string())
+                    })
+                    .unwrap_or_else(|| "someone".to_string());
+                self.typing.insert(channel_id, (name, Instant::now()));
             }
             Event::Error(err) => {
                 self.loading = false;
@@ -256,11 +481,15 @@ impl Rustcord {
         }
     }
 
-    fn push_message(&mut self, message: Message) {
-        if self.messages.iter().any(|existing| existing.id == message.id) {
-            return;
+    fn update_message(&mut self, channel_id: &str, message_id: &str, update: impl FnOnce(&mut Message)) {
+        if let Some(messages) = self.messages.get_mut(channel_id) {
+            if let Some(message) = messages
+                .iter_mut()
+                .find(|message| message.id == message_id)
+            {
+                update(message);
+            }
         }
-        self.messages.push(message);
     }
 
     fn select_channel(&mut self, channel_id: String) {
@@ -268,11 +497,19 @@ impl Rustcord {
             return;
         }
         self.selected_channel = Some(channel_id.clone());
-        self.messages.clear();
-        self.send_command(Command::FetchMessages {
-            channel_id,
-            limit: 50,
-        });
+        self.selected_message = None;
+        self.replying_to = None;
+        self.cancel_edit();
+        self.unread.remove(&channel_id);
+        self.typing.remove(&channel_id);
+        if !self.messages.contains_key(&channel_id) {
+            self.send_command(Command::FetchMessages {
+                channel_id,
+                limit: HISTORY_PAGE,
+            });
+        } else {
+            self.messages_scroll.scroll_to_bottom();
+        }
     }
 
     fn select_guild(&mut self, guild_id: String) {
@@ -281,8 +518,10 @@ impl Rustcord {
         }
         self.selected_guild = Some(guild_id.clone());
         self.selected_channel = None;
+        self.selected_message = None;
+        self.replying_to = None;
+        self.cancel_edit();
         self.channels.clear();
-        self.messages.clear();
         self.send_command(Command::FetchChannels(guild_id));
     }
 
@@ -292,11 +531,138 @@ impl Rustcord {
         }
         self.selected_guild = None;
         self.selected_channel = None;
+        self.selected_message = None;
+        self.replying_to = None;
+        self.cancel_edit();
         self.channels.clear();
-        self.messages.clear();
         if let Some(first) = self.dms.first() {
             self.select_channel(first.id.clone());
         }
+    }
+
+    fn load_older(&mut self) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        let Some(before) = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.first())
+            .map(|message| message.id.clone())
+        else {
+            return;
+        };
+        self.send_command(Command::FetchOlderMessages {
+            channel_id,
+            before,
+            limit: HISTORY_PAGE,
+        });
+    }
+
+    fn selected_message(&self) -> Option<&Message> {
+        let channel_id = self.selected_channel.as_ref()?;
+        let message_id = self.selected_message.as_ref()?;
+        self.messages
+            .get(channel_id)?
+            .iter()
+            .find(|message| &message.id == message_id)
+    }
+
+    fn is_own(&self, message: &Message) -> bool {
+        self.user
+            .as_ref()
+            .map(|user| user.id == message.author.id)
+            .unwrap_or(false)
+    }
+
+    fn reply_to(&mut self, message: &Message) {
+        self.editing = None;
+        self.input.clear();
+        let body = if message.content.trim().is_empty() {
+            message
+                .attachments
+                .first()
+                .map(|attachment| attachment.filename.clone())
+                .unwrap_or_else(|| "message".to_string())
+        } else {
+            message.content.clone()
+        };
+        self.replying_to = Some(ReplyTarget {
+            message_id: message.id.clone(),
+            author: message.author.display_name().to_string(),
+            preview: preview(&body, 80),
+        });
+    }
+
+    fn start_edit(&mut self, message: &Message) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        self.replying_to = None;
+        self.editing = Some((channel_id, message.id.clone()));
+        self.input = message.content.clone();
+    }
+
+    fn cancel_edit(&mut self) {
+        if self.editing.take().is_some() {
+            self.input.clear();
+        }
+    }
+
+    fn delete_message(&mut self, message: &Message) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        self.send_command(Command::DeleteMessage {
+            channel_id,
+            message_id: message.id.clone(),
+        });
+    }
+
+    fn toggle_reaction(&mut self, message_id: &str, emoji: String, reacted: bool) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        let message_id = message_id.to_string();
+        let command = if reacted {
+            Command::RemoveReaction {
+                channel_id,
+                message_id,
+                emoji,
+            }
+        } else {
+            Command::AddReaction {
+                channel_id,
+                message_id,
+                emoji,
+            }
+        };
+        self.send_command(command);
+    }
+
+    fn add_default_reaction(&mut self, message: &Message) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        self.send_command(Command::AddReaction {
+            channel_id,
+            message_id: message.id.clone(),
+            emoji: "👍".to_string(),
+        });
+    }
+
+    fn maybe_send_typing(&mut self) {
+        if self.editing.is_some() {
+            return;
+        }
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        if self.last_typing.elapsed() < TYPING_THROTTLE {
+            return;
+        }
+        self.last_typing = Instant::now();
+        self.send_command(Command::SendTyping(channel_id));
     }
 
     fn on_login_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -334,19 +700,33 @@ impl Rustcord {
         cx.notify();
     }
 
-    fn on_composer_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_composer_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let keystroke = &event.keystroke;
         let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key == "v";
 
         if paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.input.push_str(text.replace('\n', " ").trim());
+                self.input
+                    .push_str(text.replace('\n', " ").trim());
             }
+            self.maybe_send_typing();
         } else {
             match keystroke.key.as_str() {
                 "enter" => {
                     self.send_input();
+                    cx.notify();
+                    return;
+                }
+                "escape" => {
+                    self.cancel_edit();
+                    self.replying_to = None;
+                    self.selected_message = None;
                     cx.notify();
                     return;
                 }
@@ -362,8 +742,10 @@ impl Rustcord {
                     }
                 }
             }
+            if !self.input.is_empty() {
+                self.maybe_send_typing();
+            }
         }
-        let _ = window;
         cx.notify();
     }
 
@@ -376,26 +758,71 @@ impl Rustcord {
             return;
         }
         self.input.clear();
+
+        if let Some((edit_channel, message_id)) = self.editing.take() {
+            if edit_channel == channel_id {
+                self.send_command(Command::EditMessage {
+                    channel_id,
+                    message_id,
+                    content,
+                });
+                return;
+            }
+        }
+
+        let reply_to = self.replying_to.take().map(|target| target.message_id);
+        self.selected_message = None;
         self.send_command(Command::SendMessage {
             channel_id,
             content,
+            reply_to,
         });
     }
 
-    fn current_channel_name(&self) -> Option<String> {
+    fn current_channel(&self) -> Option<&Channel> {
         let selected = self.selected_channel.as_ref()?;
-        if let Some(guild_id) = self.selected_guild.as_ref() {
-            let _ = guild_id;
+        if self.selected_guild.is_some() {
             return self
                 .channels
                 .iter()
-                .find(|channel| &channel.id == selected)
-                .map(Channel::display_name);
+                .find(|channel| &channel.id == selected);
         }
         self.dms
             .iter()
             .find(|channel| &channel.id == selected)
-            .map(Channel::display_name)
+    }
+
+    fn current_channel_name(&self) -> Option<String> {
+        self.current_channel().map(Channel::display_name)
+    }
+
+    fn names_for(&self, channel_id: &str) -> Names {
+        let mut names = Names::default();
+        for channel in self.channels.iter().chain(self.dms.iter()) {
+            names
+                .channels
+                .insert(channel.id.clone(), channel.display_name());
+        }
+        if let Some(messages) = self.messages.get(channel_id) {
+            for message in messages {
+                names.users.insert(
+                    message.author.id.clone(),
+                    message.author.display_name().to_string(),
+                );
+                for user in &message.mentions {
+                    names
+                        .users
+                        .insert(user.id.clone(), user.display_name().to_string());
+                }
+                if let Some(referenced) = message.referenced_message.as_ref() {
+                    names.users.insert(
+                        referenced.author.id.clone(),
+                        referenced.author.display_name().to_string(),
+                    );
+                }
+            }
+        }
+        names
     }
 
     fn render_login(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -565,6 +992,59 @@ impl Rustcord {
             }))
     }
 
+    fn render_channel_row(
+        &self,
+        channel_id: &str,
+        label: String,
+        selected: bool,
+        unread: usize,
+        muted: bool,
+        prefix: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = channel_id.to_string();
+        div()
+            .id(SharedString::from(format!("channel-{channel_id}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_sm()
+            .text_color(if selected {
+                rgb(0xffffff)
+            } else if muted {
+                rgb(0x6d6f78)
+            } else {
+                rgb(MUTED)
+            })
+            .when(selected, |this| this.bg(rgb(BG_HOVER)))
+            .when(unread > 0 && !selected, |this| {
+                this.text_color(rgb(TEXT)).font_weight(FontWeight::BOLD)
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                this.select_channel(id.clone());
+            }))
+            .child(prefix.unwrap_or_default())
+            .child(div().flex_1().child(label))
+            .when(unread > 0, |this| {
+                this.child(
+                    div()
+                        .px_1()
+                        .rounded_full()
+                        .bg(rgb(ACCENT))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .child(format!("{unread}")),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_channels(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.selected_guild.as_ref() {
             Some(guild_id) => self
@@ -576,30 +1056,95 @@ impl Rustcord {
             None => "direct messages".to_string(),
         };
 
-        let entries: Vec<(String, String, bool)> = if self.selected_guild.is_some() {
-            self.channels
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        if self.selected_guild.is_some() {
+            let mut sections: Vec<(Option<String>, Vec<&Channel>)> = Vec::new();
+            let mut categories: Vec<&Channel> = self
+                .channels
                 .iter()
-                .filter(|channel| channel.is_text_like())
-                .map(|channel| {
-                    (
-                        channel.id.clone(),
-                        format!("# {}", channel.display_name()),
-                        self.selected_channel.as_deref() == Some(channel.id.as_str()),
-                    )
+                .filter(|channel| channel.is_category())
+                .collect();
+            categories.sort_by_key(|channel| channel.position.unwrap_or(i64::MAX));
+
+            let mut grouped: HashSet<String> = HashSet::new();
+            for category in categories {
+                let children: Vec<&Channel> = self
+                    .channels
+                    .iter()
+                    .filter(|channel| channel.parent_id.as_deref() == Some(category.id.as_str()))
+                    .filter(|channel| !channel.is_category())
+                    .collect();
+                grouped.insert(category.id.clone());
+                sections.push((
+                    Some(category.display_name().to_uppercase()),
+                    children,
+                ));
+            }
+
+            let orphans: Vec<&Channel> = self
+                .channels
+                .iter()
+                .filter(|channel| !channel.is_category())
+                .filter(|channel| {
+                    channel
+                        .parent_id
+                        .as_ref()
+                        .map(|parent| !grouped.contains(parent))
+                        .unwrap_or(true)
                 })
-                .collect()
+                .collect();
+            if !orphans.is_empty() {
+                sections.insert(0, (None, orphans));
+            }
+
+            for (header, channels) in sections {
+                if let Some(header) = header {
+                    rows.push(
+                        div()
+                            .px_2()
+                            .pt_3()
+                            .pb_1()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(MUTED))
+                            .child(header)
+                            .into_any_element(),
+                    );
+                }
+                for channel in channels {
+                    let selected =
+                        self.selected_channel.as_deref() == Some(channel.id.as_str());
+                    let unread = self.unread.get(&channel.id).copied().unwrap_or(0);
+                    let label = channel.display_name();
+                    let muted = channel.is_voice() || channel.kind == ChannelKind::Thread;
+                    let prefix = Some(format!("{} ", channel.sigil()));
+                    rows.push(self.render_channel_row(
+                        &channel.id,
+                        label,
+                        selected,
+                        unread,
+                        muted,
+                        prefix,
+                        cx,
+                    ));
+                }
+            }
         } else {
-            self.dms
-                .iter()
-                .map(|channel| {
-                    (
-                        channel.id.clone(),
-                        format!("@ {}", channel.display_name()),
-                        self.selected_channel.as_deref() == Some(channel.id.as_str()),
-                    )
-                })
-                .collect()
-        };
+            for channel in &self.dms {
+                let selected = self.selected_channel.as_deref() == Some(channel.id.as_str());
+                let unread = self.unread.get(&channel.id).copied().unwrap_or(0);
+                rows.push(self.render_channel_row(
+                    &channel.id,
+                    channel.display_name(),
+                    selected,
+                    unread,
+                    false,
+                    Some("@ ".to_string()),
+                    cx,
+                ));
+            }
+        }
 
         div()
             .flex()
@@ -627,23 +1172,7 @@ impl Rustcord {
                     .p_2()
                     .gap_1()
                     .overflow_y_scroll()
-                    .children(entries.into_iter().map(|(id, label, selected)| {
-                        let button_id = SharedString::from(format!("channel-{id}"));
-                        div()
-                            .id(button_id)
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_sm()
-                            .text_color(if selected { rgb(0xffffff) } else { rgb(MUTED) })
-                            .when(selected, |this| this.bg(rgb(BG_HOVER)))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
-                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                                this.select_channel(id.clone());
-                            }))
-                            .child(label)
-                    })),
+                    .children(rows),
             )
             .child(
                 div()
@@ -657,12 +1186,10 @@ impl Rustcord {
                     .border_color(rgb(BG_RAIL))
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(
-                        div().flex_1().child(match self.user.as_ref() {
-                            Some(user) => format!("{}  ·  {}", user.display_name(), self.status),
-                            None => self.status.clone(),
-                        }),
-                    )
+                    .child(div().flex_1().child(match self.user.as_ref() {
+                        Some(user) => format!("{}  ·  {}", user.display_name(), self.status),
+                        None => self.status.clone(),
+                    }))
                     .child(
                         div()
                             .id("logout-button")
@@ -674,6 +1201,389 @@ impl Rustcord {
                             .child("sign out"),
                     ),
             )
+    }
+
+    fn render_message(
+        &self,
+        message: &Message,
+        compact: bool,
+        names: &Names,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message_id = message.id.clone();
+        let selected = self.selected_message.as_deref() == Some(message_id.as_str());
+        let color = author_color(&message.author.id);
+
+        let mut text_style = window.text_style();
+        text_style.color = rgb(TEXT).into();
+        text_style.font_weight = FontWeight::NORMAL;
+        let (content, highlights) = format::render(&message.content, names);
+
+        let mut column = div().flex().flex_col().w_full().gap_1();
+
+        if let Some(referenced) = message.referenced_message.as_ref() {
+            let author = referenced.author.display_name().to_string();
+            let body = if referenced.content.trim().is_empty() {
+                "[attachment]".to_string()
+            } else {
+                preview(&referenced.content, 90)
+            };
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(div().w(px(18.)).child("↳"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(author_color(&referenced.author.id)))
+                            .child(author),
+                    )
+                    .child(div().flex_1().child(body)),
+            );
+        }
+
+        if !message.content.trim().is_empty() {
+            column = column.child(
+                div()
+                    .text_sm()
+                    .child(StyledText::new(content).with_default_highlights(&text_style, highlights)),
+            );
+        }
+
+        for attachment in &message.attachments {
+            let label = if attachment.is_image() {
+                format!(
+                    "[image] {}  ·  {}",
+                    attachment.filename,
+                    attachment.human_size()
+                )
+            } else {
+                format!(
+                    "[file] {}  ·  {}",
+                    attachment.filename,
+                    attachment.human_size()
+                )
+            };
+            column = column.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(LINK))
+                    .child(label),
+            );
+        }
+
+        for embed in &message.embeds {
+            column = column.child(self.render_embed(embed, names, window));
+        }
+
+        if !message.reactions.is_empty() {
+            let mut chips: Vec<AnyElement> = Vec::new();
+            for reaction in &message.reactions {
+                let emoji = reaction.emoji.clone();
+                let reacted = reaction.reacted;
+                let key = emoji.key();
+                let target_id = message_id.clone();
+                chips.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "reaction-{}-{}",
+                            message_id,
+                            emoji.key()
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if reacted {
+                            rgb(ACCENT)
+                        } else {
+                            rgb(BG_RAIL)
+                        })
+                        .when(reacted, |this| this.bg(rgb(0x3c3f45)))
+                        .when(!reacted, |this| this.bg(rgb(BG_EMBED)))
+                        .text_xs()
+                        .text_color(if reacted { rgb(0xffffff) } else { rgb(MUTED) })
+                        .cursor_pointer()
+                        .hover(|style| style.border_color(rgb(ACCENT)))
+                        .on_click(cx.listener(
+                            move |this, _: &gpui::ClickEvent, _window, _cx| {
+                                this.toggle_reaction(&target_id, key.clone(), reacted);
+                            },
+                        ))
+                        .child(emoji.label())
+                        .child(format!("{}", reaction.count))
+                        .into_any_element(),
+                );
+            }
+            column = column.child(div().flex().flex_row().flex_wrap().gap_1().children(chips));
+        }
+
+        let mut row = div()
+            .id(SharedString::from(format!("message-{message_id}")))
+            .flex()
+            .flex_row()
+            .w_full()
+            .px_4()
+            .gap_2()
+            .hover(|style| style.bg(rgb(0x2e3035)))
+            .when(selected, |this| this.bg(rgb(0x2e3035)))
+            .on_click(cx.listener(
+                move |this, _: &gpui::ClickEvent, _window, _cx| {
+                    this.selected_message = Some(message_id.clone());
+                    this.editing = None;
+                },
+            ));
+
+        if compact {
+            row = row.py_0p5().child(
+                div()
+                    .w(px(56.))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(message.short_time().get(..5).unwrap_or("").to_string()),
+            );
+        } else {
+            row = row.pt_2().pb_1().child(
+                div()
+                    .size(px(38.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(color))
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(message.author.initials()),
+            );
+        }
+
+        let mut body = div().flex().flex_col().flex_1().gap_1();
+        if !compact {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(color))
+                            .child(message.author.display_name().to_string()),
+                    )
+                    .when(message.author.bot, |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(ACCENT))
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child("bot"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(message.short_time()),
+                    )
+                    .when(message.pinned, |this| {
+                        this.child(div().text_xs().text_color(rgb(MUTED)).child("pinned"))
+                    }),
+            );
+        }
+
+        body = body.child(column);
+        row.child(body).into_any_element()
+    }
+
+    fn render_embed(&self, embed: &Embed, names: &Names, window: &Window) -> AnyElement {
+        let mut text_style = window.text_style();
+        text_style.color = rgb(TEXT).into();
+        text_style.font_weight = FontWeight::NORMAL;
+
+        let mut body = div().flex().flex_col().flex_1().gap_1();
+
+        if let Some(author) = embed.author.as_ref().filter(|author| !author.name.is_empty()) {
+            body = body.child(div().text_xs().text_color(rgb(MUTED)).child(author.name.clone()));
+        }
+        if let Some(title) = embed.title.as_ref().filter(|title| !title.is_empty()) {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(LINK))
+                    .child(title.clone()),
+            );
+        }
+        if let Some(description) = embed
+            .description
+            .as_ref()
+            .filter(|description| !description.is_empty())
+        {
+            let (text, highlights) = format::render(description, names);
+            body = body.child(
+                div()
+                    .text_sm()
+                    .child(StyledText::new(text).with_default_highlights(&text_style, highlights)),
+            );
+        }
+        for field in &embed.fields {
+            let (text, highlights) = format::render(&field.value, names);
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(field.name.clone()),
+                    )
+                    .child(
+                        div().text_sm().child(
+                            StyledText::new(text).with_default_highlights(&text_style, highlights),
+                        ),
+                    ),
+            );
+        }
+        if let Some(image) = embed
+            .image
+            .as_ref()
+            .or(embed.thumbnail.as_ref())
+            .filter(|media| !media.url.is_empty())
+        {
+            let size = match (image.width, image.height) {
+                (Some(width), Some(height)) => format!("  ·  {width}x{height}"),
+                _ => String::new(),
+            };
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(LINK))
+                    .child(format!("[image]{size}")),
+            );
+        }
+        if let Some(footer) = embed.footer.as_ref().filter(|footer| !footer.text.is_empty()) {
+            body = body.child(div().text_xs().text_color(rgb(MUTED)).child(footer.text.clone()));
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded_sm()
+            .bg(rgb(BG_EMBED))
+            .child(div().w(px(3.)).bg(rgb(embed.accent())))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_action_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let message = self.selected_message()?.clone();
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .text_color(rgb(MUTED));
+
+        bar = bar.child(
+            div()
+                .flex_1()
+                .child(format!(
+                    "selected: {} — {}",
+                    message.author.display_name(),
+                    preview(
+                        if message.content.trim().is_empty() {
+                            "[attachment]"
+                        } else {
+                            &message.content
+                        },
+                        60
+                    )
+                )),
+        );
+
+        let reply = message.clone();
+        bar = bar.child(
+            div()
+                .id("action-reply")
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                    this.reply_to(&reply);
+                }))
+                .child("reply"),
+        );
+
+        if self.is_own(&message) {
+            let edit = message.clone();
+            bar = bar.child(
+                div()
+                    .id("action-edit")
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                        this.start_edit(&edit);
+                    }))
+                    .child("edit"),
+            );
+            let delete = message.clone();
+            bar = bar.child(
+                div()
+                    .id("action-delete")
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(DANGER)))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                        this.delete_message(&delete);
+                    }))
+                    .child("delete"),
+            );
+        }
+
+        let react = message.clone();
+        bar = bar.child(
+            div()
+                .id("action-react")
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                    this.add_default_reaction(&react);
+                }))
+                .child("+ 👍"),
+        );
+
+        bar = bar.child(
+            div()
+                .id("action-close")
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, _cx| {
+                    this.selected_message = None;
+                }))
+                .child("x"),
+        );
+
+        Some(bar.into_any_element())
     }
 
     fn render_messages(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -719,6 +1629,96 @@ impl Rustcord {
                 .into_any_element();
         };
 
+        let channel_id = self.selected_channel.clone().unwrap_or_default();
+        let names = self.names_for(&channel_id);
+        let typed_message: &[Message] = self
+            .messages
+            .get(&channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        if !typed_message.is_empty() {
+            rows.push(
+                div()
+                    .id("load-older")
+                    .px_4()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, _cx| {
+                        this.load_older();
+                    }))
+                    .child("load older messages")
+                    .into_any_element(),
+            );
+        }
+
+        let mut previous: Option<&Message> = None;
+        let mut last_day = "";
+        for message in typed_message {
+            let same_day = message.day() == last_day;
+            if !same_day {
+                last_day = message.day();
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.))
+                                .bg(rgb(BG_RAIL)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(MUTED))
+                                .child(message.day().to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.))
+                                .bg(rgb(BG_RAIL)),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            let compact = same_day
+                && previous
+                    .map(|previous| {
+                        previous.author.id == message.author.id
+                            && previous.referenced_message.is_none()
+                            && message.referenced_message.is_none()
+                            && previous
+                                .minutes()
+                                .zip(message.minutes())
+                                .map(|(before, after)| after - before < 5)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+
+            rows.push(self.render_message(message, compact, &names, window, cx));
+            previous = Some(message);
+        }
+
+        let typing = self
+            .typing
+            .get(&channel_id)
+            .filter(|(_, at)| at.elapsed() < TYPING_TIMEOUT)
+            .map(|(name, _)| format!("{name} is typing…"))
+            .unwrap_or_default();
+
         div()
             .flex()
             .flex_col()
@@ -746,87 +1746,110 @@ impl Rustcord {
                     .overflow_y_scroll()
                     .track_scroll(&self.messages_scroll)
                     .py_2()
-                    .children(self.messages.iter().map(|message| {
-                        let name = message.author.display_name().to_string();
-                        let color = author_color(&message.author.id);
-                        let content = if message.content.trim().is_empty() {
-                            "[no text content]".to_string()
-                        } else {
-                            message.content.clone()
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .px_4()
-                            .py_1()
-                            .hover(|style| style.bg(rgb(0x2e3035)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(color))
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(message.short_time()),
-                                    ),
-                            )
-                            .child(div().text_sm().text_color(rgb(TEXT)).child(content))
-                    })),
+                    .children(rows),
             )
-            .child(self.render_composer(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(typing),
+                    )
+                    .when_some(self.render_action_bar(cx), |this, bar| this.child(bar))
+                    .child(self.render_composer(window, cx)),
+            )
             .into_any_element()
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.input_focus.is_focused(window);
-        let placeholder = self
-            .current_channel_name()
-            .map(|name| format!("message {name}"))
-            .unwrap_or_else(|| "pick a channel first".to_string());
+        let editing = self.editing.is_some();
+        let placeholder = if editing {
+            "editing message — enter saves, esc cancels".to_string()
+        } else {
+            self.current_channel_name()
+                .map(|name| format!("message {name}"))
+                .unwrap_or_else(|| "pick a channel first".to_string())
+        };
 
         div()
             .p_3()
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(BG_INPUT))
-                    .track_focus(&self.input_focus)
-                    .on_key_down(cx.listener(Self::on_composer_key))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
-                            window.focus(&this.input_focus);
-                        }),
-                    )
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(if self.input.is_empty() { rgb(MUTED) } else { rgb(TEXT) })
-                            .child(if self.input.is_empty() {
-                                placeholder
-                            } else {
-                                self.input.clone()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(BG_INPUT))
+                            .track_focus(&self.input_focus)
+                            .on_key_down(cx.listener(Self::on_composer_key))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
+                                    window.focus(&this.input_focus);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(if self.input.is_empty() {
+                                        rgb(MUTED)
+                                    } else {
+                                        rgb(TEXT)
+                                    })
+                                    .child(if self.input.is_empty() {
+                                        placeholder
+                                    } else {
+                                        self.input.clone()
+                                    }),
+                            )
+                            .when(focused, |this| {
+                                this.child(div().w(px(2.)).h(px(16.)).bg(rgb(TEXT)))
                             }),
                     )
-                    .when(focused, |this| {
-                        this.child(div().w(px(2.)).h(px(16.)).bg(rgb(TEXT)))
+                    .when_some(self.replying_to.as_ref(), |this, target| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(format!(
+                                            "replying to {}: {}",
+                                            target.author, target.preview
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("cancel-reply")
+                                        .cursor_pointer()
+                                        .hover(|style| style.text_color(rgb(DANGER)))
+                                        .on_click(cx.listener(
+                                            |this, _: &gpui::ClickEvent, _window, _cx| {
+                                                this.replying_to = None;
+                                            },
+                                        ))
+                                        .child("cancel"),
+                                ),
+                        )
                     }),
             )
     }

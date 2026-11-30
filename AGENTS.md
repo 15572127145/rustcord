@@ -22,8 +22,9 @@ cargo build --release
 - `gpui` is a normal crates.io dep (`0.2`), not a git dep.
 - `[patch.crates-io]` vendors a one-line `xattr` fix (current `libc` dropped `ENOATTR`
   on linux). don't delete it.
-- there are no unit tests. a change counts as verified when `cargo build --release`
-  passes and the headless smoke test still works:
+- the models and the content formatter have unit tests. a change counts as verified when
+  `cargo build --release` and `cargo test --lib --bins` pass and the headless smoke test
+  still works:
 
 ```sh
 DISCORD_TOKEN='...' cargo run --bin headless -- 15
@@ -37,6 +38,7 @@ DISCORD_TOKEN='...' cargo run --bin headless -- 20 --send 'hello'
 
 ```
 src/main.rs             the whole ui: login screen, rail, channel list, messages, composer
+src/format.rs           discord markdown (and mentions/links) -> text + style ranges for gpui
 src/discord/api.rs      rest client
 src/discord/gateway.rs  websocket gateway, reconnects forever with backoff
 src/discord/model.rs    serde models + display helpers (display_name, initials, ...)
@@ -61,6 +63,15 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   and shows the error. `Event::Error` is for everything else and renders the error page.
 - new `Event` variants must be handled in `Rustcord::handle_event`. `headless.rs` has a
   catch-all arm, but add a useful print there if the event matters for smoke tests.
+- the gateway tracks `session_id` + sequence and sends `RESUME` on reconnect, so a dropped
+  socket replays missed dispatches instead of re-identifying. an `INVALID_SESSION` with
+  `false` drops the session and a fresh identify follows.
+- message state lives in the ui (`Rustcord::messages`, a per-channel cache), not in the
+  worker. dispatch handlers patch that cache: create/update replace by id, deletes retain,
+  reaction events patch counts. keep the cache authoritative instead of refetching a
+  channel on every event.
+- a command that has nothing to report (typing, reactions) returns `Ok(None)` from
+  `handle_command` and sends no event.
 
 ## ui notes
 
@@ -73,6 +84,12 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
 - colors are the consts at the top of `main.rs`; text is `{}` interpolation into `div`
   children, no widget layer.
 - messages scroll to bottom through `ScrollHandle` on new/sent messages.
+- clicking a message selects it and the action bar above the composer offers reply /
+  edit / delete (own messages) / react. escape clears all three.
+- rich content goes through `format::render` and is drawn as `StyledText` with
+  `with_default_highlights`, so the parent div's text size still applies.
+- typing indicators are stored with an `Instant` and filtered against `TYPING_TIMEOUT`;
+  outgoing typing is throttled by `TYPING_THROTTLE`.
 
 ## tokens
 

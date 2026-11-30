@@ -77,6 +77,7 @@ fn main() {
                                     .send_blocking(Command::SendMessage {
                                         channel_id,
                                         content: text.clone(),
+                                        reply_to: None,
                                     })
                                     .unwrap();
                             }
@@ -91,6 +92,21 @@ fn main() {
                             message.author.display_name(),
                             message.content
                         );
+                    }
+                    Event::MessageUpdated(message) => {
+                        println!("edited message {}: {}", message.id, message.content);
+                    }
+                    Event::MessageDeleted { message_id, .. } => {
+                        println!("deleted message {message_id}");
+                    }
+                    Event::OlderMessages { messages, .. } => {
+                        println!("older page: {} messages", messages.len());
+                    }
+                    Event::ReactionAdded { emoji, .. } => {
+                        println!("reaction {} added", emoji.label());
+                    }
+                    Event::ReactionRemoved { emoji, .. } => {
+                        println!("reaction {} removed", emoji.label());
                     }
                     Event::Error(err) => eprintln!("error: {err}"),
                     Event::Status(status) => println!("status: {status}"),
