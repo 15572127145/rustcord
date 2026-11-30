@@ -1,4 +1,5 @@
 pub mod api;
+pub mod client_props;
 pub mod gateway;
 pub mod model;
 
@@ -25,6 +26,7 @@ pub enum Command {
     UploadFile { channel_id: String, path: String },
     CreateForumPost { channel_id: String, name: String, content: String },
     AcceptFriend(String),
+    SendFriendRequest(String),
     RemoveFriend(String),
     OpenDm(String),
     Search {
@@ -254,6 +256,10 @@ async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
             .map(|relationships| Some(Event::Relationships(relationships))),
         Command::AcceptFriend(user_id) => api
             .accept_friend(&user_id)
+            .await
+            .map(|()| Some(Event::RelationshipsChanged)),
+        Command::SendFriendRequest(target) => api
+            .send_friend_request(&target)
             .await
             .map(|()| Some(Event::RelationshipsChanged)),
         Command::RemoveFriend(user_id) => api

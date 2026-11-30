@@ -27,6 +27,9 @@ pub async fn run(token: String, events: Sender<Event>) {
     let mut session: Option<Session> = None;
     let mut sequence: Option<i64> = None;
     let mut backoff = 1u64;
+    // consecutive failed identifies with no session; discord rate-limits (and
+    // eventually flags) accounts that reconnect-loop, so back off instead.
+    let mut failed_identifies = 0u32;
 
     loop {
         let mut immediate = false;
@@ -37,20 +40,31 @@ pub async fn run(token: String, events: Sender<Event>) {
             &mut sequence,
             &mut backoff,
             &mut immediate,
+            &mut failed_identifies,
         )
         .await;
 
         if let Err(err) = result {
+            let message = format!("{err:#}");
+            // a rejected token cannot be retried away, and an identify
+            // storm is what gets accounts terminated.
+            if message.contains("authentication failed") {
+                let _ = events.send(Event::LoginFailed(message)).await;
+                return;
+            }
             let _ = events
-                .send(Event::Status(format!("gateway: {err:#}")))
+                .send(Event::Status(format!("gateway: {message}")))
                 .await;
         }
 
         if immediate {
             tokio::time::sleep(Duration::from_millis(500)).await;
         } else {
-            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            let factor = 1u64 << failed_identifies.min(4);
+            let wait = backoff.saturating_mul(factor).min(MAX_BACKOFF_SECS);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
             backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+            failed_identifies = failed_identifies.saturating_add(1);
         }
     }
 }
@@ -62,6 +76,7 @@ async fn connect_and_run(
     sequence: &mut Option<i64>,
     backoff: &mut u64,
     immediate: &mut bool,
+    failed_identifies: &mut u32,
 ) -> Result<()> {
     let url = session
         .as_ref()
@@ -88,7 +103,21 @@ async fn connect_and_run(
                         socket.send(WsMessage::Pong(payload)).await.ok();
                         continue;
                     }
-                    WsMessage::Close(_) => return Ok(()),
+                    WsMessage::Close(frame) => {
+                        // 4004 means discord rejected the token; anything else
+                        // is worth a logged code before we retry.
+                        if let Some(frame) = frame {
+                            let code = u16::from(frame.code);
+                            if code == 4004 {
+                                anyhow::bail!("authentication failed ({code})");
+                            }
+                            return Err(anyhow::anyhow!(
+                                "gateway closed with {code}: {}",
+                                frame.reason
+                            ));
+                        }
+                        return Ok(());
+                    }
                     _ => continue,
                 };
 
@@ -145,7 +174,10 @@ async fn connect_and_run(
                             *session = None;
                             *sequence = None;
                         }
-                        *immediate = true;
+                        // re-identify through the normal backoff path, never
+                        // the fast one: an invalid session loop is an
+                        // identify storm.
+                        *immediate = false;
                         return Ok(());
                     }
                     Some(0) => {
@@ -163,12 +195,14 @@ async fn connect_and_run(
                                     });
                                 }
                                 *backoff = 1;
+                                *failed_identifies = 0;
                                 if let Ok(user) = serde_json::from_value::<User>(data["user"].clone()) {
                                     let _ = events.send(Event::Ready(user)).await;
                                 }
                             }
                             "RESUMED" => {
                                 *backoff = 1;
+                                *failed_identifies = 0;
                                 let _ = events.send(Event::Status("gateway resumed".into())).await;
                             }
                             "MESSAGE_CREATE" => {
@@ -474,22 +508,7 @@ fn identify_payload(token: &str) -> Value {
         "d": {
             "token": token,
             "capabilities": 16_381,
-            "properties": {
-                "os": "Linux",
-                "browser": "Chrome",
-                "device": "",
-                "system_locale": "en-US",
-                "browser_user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "browser_version": "131.0.0.0",
-                "os_version": "",
-                "referrer": "",
-                "referring_domain": "",
-                "referrer_current": "",
-                "referring_domain_current": "",
-                "release_channel": "stable",
-                "client_build_number": 350_000,
-                "client_event_source": null
-            },
+            "properties": super::client_props::properties(),
             "presence": {
                 "status": "online",
                 "since": 0,

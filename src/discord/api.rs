@@ -10,8 +10,16 @@ use serde_json::{Value, json};
 use super::model::{Channel, Guild, Message, Relationship, User};
 
 const API_BASE: &str = "https://discord.com/api/v10";
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Overridable so tests can point the client at a local server instead of
+/// hammering discord with a real account.
+fn api_base() -> String {
+    std::env::var("RUSTCORD_API_BASE").unwrap_or_else(|_| API_BASE.to_string())
+}
 const MAX_ATTEMPTS: usize = 3;
+/// A 429 can ask for minutes; sleeping the real amount is what keeps the
+/// account alive. Only cap absurd values so the worker cannot wedge forever.
+const MAX_RETRY_AFTER_SECS: f64 = 900.0;
 
 /// What discord's `X-RateLimit-*` headers told us about one route.
 #[derive(Clone, Copy, Default)]
@@ -31,7 +39,7 @@ pub struct Api {
 impl Api {
     pub fn new(token: impl Into<String>) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
+            .user_agent(super::client_props::user_agent())
             .build()
             .expect("failed to build http client");
         Self {
@@ -40,6 +48,25 @@ impl Api {
             buckets: Arc::new(Mutex::new(HashMap::new())),
             global_until: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Route key with snowflakes folded away, so every message send shares one
+    /// bucket instead of each id getting its own (which defeats the limiter).
+    fn route_key(method: &reqwest::Method, path: &str) -> String {
+        let path = path.split('?').next().unwrap_or(path);
+        let mut out = String::with_capacity(path.len() + 1);
+        out.push('/');
+        for (index, segment) in path.split('/').filter(|s| !s.is_empty()).enumerate() {
+            if index > 0 {
+                out.push('/');
+            }
+            if segment.len() >= 15 && segment.bytes().all(|b| b.is_ascii_digit()) {
+                out.push_str(":id");
+            } else {
+                out.push_str(segment);
+            }
+        }
+        format!("{} {out}", method.as_str())
     }
 
     /// Sleeps until the route's bucket (or a global limit) allows another call.
@@ -111,14 +138,16 @@ impl Api {
         path: &str,
         body: Option<Value>,
     ) -> Result<String> {
-        let key = format!("{} {path}", method.as_str());
+        let key = Self::route_key(&method, path);
         for attempt in 1..=MAX_ATTEMPTS {
             self.wait_for_budget(&key).await;
 
             let mut request = self
                 .http
-                .request(method.clone(), format!("{API_BASE}{path}"))
-                .header(reqwest::header::AUTHORIZATION, &self.token);
+                .request(method.clone(), format!("{}{path}", api_base()))
+                .header(reqwest::header::AUTHORIZATION, &self.token)
+                .header("x-super-properties", super::client_props::encoded())
+                .header("x-discord-locale", super::client_props::LOCALE);
             if let Some(body) = body.as_ref() {
                 request = request.json(body);
             }
@@ -133,14 +162,22 @@ impl Api {
                     .ok()
                     .and_then(|value| value["retry_after"].as_f64())
                     .unwrap_or(1.0);
-                if attempt == MAX_ATTEMPTS {
-                    bail!("rate limited by discord ({retry_after:.1}s)");
-                }
-                let wait = Duration::from_secs_f64(retry_after.min(5.0));
+                let wait = Duration::from_secs_f64(retry_after.clamp(0.0, MAX_RETRY_AFTER_SECS));
                 if text.contains("\"global\": true") || text.contains("\"global\":true") {
                     if let Ok(mut global) = self.global_until.lock() {
                         *global = Some(Instant::now() + wait);
                     }
+                } else if let Ok(mut buckets) = self.buckets.lock() {
+                    buckets.insert(
+                        key.clone(),
+                        Bucket {
+                            remaining: 0,
+                            reset_at: Some(Instant::now() + wait),
+                        },
+                    );
+                }
+                if attempt == MAX_ATTEMPTS {
+                    bail!("rate limited by discord ({retry_after:.1}s)");
                 }
                 tokio::time::sleep(wait).await;
                 continue;
@@ -348,6 +385,38 @@ impl Api {
         .await
     }
 
+    /// Sends a friend request. A snowflake targets the user directly; anything
+    /// else is treated as `username` or `username#discriminator`.
+    pub async fn send_friend_request(&self, target: &str) -> Result<()> {
+        let target = target.trim().trim_start_matches('@');
+        if target.len() >= 15 && target.bytes().all(|b| b.is_ascii_digit()) {
+            return self
+                .send_unit(
+                    reqwest::Method::PUT,
+                    &format!("/users/@me/relationships/{target}"),
+                    Some(json!({ "type": 1 })),
+                )
+                .await;
+        }
+
+        let (username, discriminator) = match target.split_once('#') {
+            Some((username, discriminator)) => (username, discriminator),
+            None => (target, ""),
+        };
+        if username.is_empty() {
+            bail!("enter a discord username or user id");
+        }
+        self.send_unit(
+            reqwest::Method::POST,
+            "/users/@me/relationships",
+            Some(json!({
+                "username": username,
+                "discriminator": discriminator,
+            })),
+        )
+        .await
+    }
+
     pub async fn remove_relationship(&self, user_id: &str) -> Result<()> {
         self.send_unit(
             reqwest::Method::DELETE,
@@ -430,7 +499,7 @@ impl Api {
 
         let response = self
             .http
-            .post(format!("{API_BASE}/channels/{channel_id}/messages"))
+            .post(format!("{}/channels/{channel_id}/messages", api_base()))
             .header(reqwest::header::AUTHORIZATION, &self.token)
             .multipart(form)
             .send()
@@ -519,4 +588,124 @@ fn encode_segment(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// The api base is process-global, so these tests must not overlap.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Minimal http stub serving `responses` in order (last one repeats).
+    /// Returns the base url and every raw request it saw.
+    fn stub_server(
+        responses: Vec<String>,
+    ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buffer = [0u8; 16384];
+                let Ok(read) = stream.read(&mut buffer) else {
+                    continue;
+                };
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let response = responses
+                    .get(index)
+                    .unwrap_or_else(|| responses.last().expect("at least one response"));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v10"), seen)
+    }
+
+    fn response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn run_with_base<T>(base: &str, body: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        unsafe { std::env::set_var("RUSTCORD_API_BASE", base) };
+        let result = body();
+        unsafe { std::env::remove_var("RUSTCORD_API_BASE") };
+        result
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn requests_carry_a_coherent_fingerprint() {
+        let (base, seen) =
+            stub_server(vec![response("200 OK", r#"{"id":"1","username":"tester"}"#)]);
+
+        run_with_base(&base, || {
+            block_on(async {
+                Api::new("fake.token.value").current_user().await.unwrap();
+            });
+        });
+
+        let request = seen.lock().unwrap().first().cloned().unwrap_or_default();
+        let lower = request.to_lowercase();
+        assert!(lower.contains("authorization: fake.token.value"), "{request}");
+        assert!(lower.contains("x-super-properties: "), "{request}");
+        assert!(lower.contains("x-discord-locale: en-us"), "{request}");
+        assert!(
+            request.contains(&super::super::client_props::user_agent()),
+            "user agent not sent: {request}"
+        );
+    }
+
+    #[test]
+    fn honors_the_full_retry_after() {
+        let (base, seen) = stub_server(vec![
+            response("429 Too Many Requests", r#"{"retry_after":0.6,"global":true}"#),
+            response("200 OK", r#"{"id":"1","username":"x"}"#),
+        ]);
+
+        let started = Instant::now();
+        run_with_base(&base, || {
+            block_on(async {
+                Api::new("fake").current_user().await.unwrap();
+            });
+        });
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "retried after only {elapsed:?}; should wait out retry_after"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn route_key_folds_snowflakes() {
+        let send = Api::route_key(
+            &reqwest::Method::POST,
+            "/channels/123456789012345678/messages",
+        );
+        let other = Api::route_key(
+            &reqwest::Method::POST,
+            "/channels/987654321098765432/messages",
+        );
+        assert_eq!(send, other);
+        assert_eq!(send, "POST /channels/:id/messages");
+    }
 }

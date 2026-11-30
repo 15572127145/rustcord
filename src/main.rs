@@ -235,6 +235,8 @@ struct Rustcord {
     /// channel id -> when we last acked it, so acks stay under the rate limit
     last_ack: HashMap<String, Instant>,
     friends: Vec<Relationship>,
+    friend_input: String,
+    friend_focus: FocusHandle,
     /// guild id -> active threads, rendered under their parent channel
     threads: HashMap<String, Vec<Channel>>,
     friends_view: bool,
@@ -276,6 +278,7 @@ struct Rustcord {
 impl Rustcord {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input_focus = cx.focus_handle();
+        let friend_focus = cx.focus_handle();
         window.focus(&input_focus);
 
         let (cached_messages, cached_unread) = store::Store::load().into_parts();
@@ -297,6 +300,8 @@ impl Rustcord {
             forum_threads: HashMap::new(),
             last_ack: HashMap::new(),
             friends: Vec::new(),
+            friend_input: String::new(),
+            friend_focus,
             threads: HashMap::new(),
             friends_view: false,
             search_open: false,
@@ -1262,6 +1267,47 @@ impl Rustcord {
         self.cursor = self.cursor.min(self.input.len());
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
+    }
+
+    fn submit_friend_request(&mut self) {
+        let target = self.friend_input.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        self.send_command(Command::SendFriendRequest(target));
+        self.friend_input.clear();
+    }
+
+    fn on_friend_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keystroke = &event.keystroke;
+        let paste = (keystroke.modifiers.control || keystroke.modifiers.platform)
+            && keystroke.key == "v";
+        if paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.friend_input.push_str(text.trim());
+            }
+        } else {
+            match keystroke.key.as_str() {
+                "enter" => self.submit_friend_request(),
+                "backspace" => {
+                    self.friend_input.pop();
+                }
+                "escape" => self.friend_input.clear(),
+                _ => {
+                    if let Some(text) = keystroke.key_char.as_ref() {
+                        if !keystroke.modifiers.control && !keystroke.modifiers.platform {
+                            self.friend_input.push_str(text);
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn prev_boundary(&self) -> usize {
@@ -2629,6 +2675,66 @@ impl Rustcord {
             .collect();
 
         let mut rows: Vec<AnyElement> = Vec::new();
+
+        rows.push(
+            div()
+                .px_4()
+                .pt_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_INPUT))
+                        .track_focus(&self.friend_focus)
+                        .on_key_down(cx.listener(Self::on_friend_key))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
+                                window.focus(&this.friend_focus);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(if self.friend_input.is_empty() {
+                                    rgb(MUTED)
+                                } else {
+                                    rgb(TEXT)
+                                })
+                                .child(if self.friend_input.is_empty() {
+                                    "add friend by username or id".to_string()
+                                } else {
+                                    format!("{}|", self.friend_input)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("add-friend")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(ACCENT))
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x4752c4)))
+                                .on_click(cx.listener(
+                                    |this, _: &gpui::ClickEvent, _window, cx| {
+                                        this.submit_friend_request();
+                                        cx.notify();
+                                    },
+                                ))
+                                .child("send request"),
+                        ),
+                )
+                .into_any_element(),
+        );
 
         if !incoming.is_empty() {
             rows.push(
