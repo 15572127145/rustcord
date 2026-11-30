@@ -1254,7 +1254,7 @@ impl Rustcord {
                 _ => {
                     if let Some(text) = keystroke.key_char.as_ref() {
                         if !keystroke.modifiers.control && !keystroke.modifiers.platform {
-                            self.token_input.push_str(text);
+                            self.token_input.push_str(&format::typable(text));
                         }
                     }
                 }
@@ -1301,7 +1301,7 @@ impl Rustcord {
                 _ => {
                     if let Some(text) = keystroke.key_char.as_ref() {
                         if !keystroke.modifiers.control && !keystroke.modifiers.platform {
-                            self.friend_input.push_str(text);
+                            self.friend_input.push_str(&format::typable(text));
                         }
                     }
                 }
@@ -1390,7 +1390,10 @@ impl Rustcord {
                 _ => {
                     if let Some(text) = keystroke.key_char.as_ref() {
                         if !keystroke.modifiers.control && !keystroke.modifiers.platform {
-                            self.insert_input(text);
+                            let text = format::typable(text);
+                            if !text.is_empty() {
+                                self.insert_input(&text);
+                            }
                         }
                     }
                 }

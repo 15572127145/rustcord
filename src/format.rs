@@ -515,3 +515,40 @@ mod tests {
         assert_eq!(format_timestamp(1_766_000_000), "2025-12-17 19:33 UTC");
     }
 }
+
+/// Strips characters that must never reach an input field.
+///
+/// gpui hands us `keystroke.key_char` verbatim, and on X11/wayland some chords
+/// (and input-method/compose events) yield C0/C1 control characters. `ctrl+l`
+/// arrives as `0x0c` and used to be inserted into the composer as a visible
+/// glyph. newlines are handled by the caller, tabs are kept.
+pub fn typable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect()
+}
+
+#[cfg(test)]
+mod typable_tests {
+    use super::typable;
+
+    #[test]
+    fn drops_control_characters() {
+        assert_eq!(typable("\u{c}"), "");
+        assert_eq!(typable("\r"), "");
+        assert_eq!(typable("\u{1b}"), "");
+        assert_eq!(typable("0c/0c0c\\"), "0c/0c0c\\");
+    }
+
+    #[test]
+    fn keeps_printable_text_and_tabs() {
+        assert_eq!(typable("hi there"), "hi there");
+        assert_eq!(typable("é"), "é");
+        assert_eq!(typable("a\tb"), "a\tb");
+    }
+
+    #[test]
+    fn mixed_runs_keep_the_printable_part() {
+        assert_eq!(typable("a\u{c}b"), "ab");
+    }
+}
