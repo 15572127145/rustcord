@@ -6,12 +6,19 @@ mod format;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
 use async_channel::Sender;
 use format::Names;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
+use futures_util::io::AsyncReadExt as _;
+use gpui::http_client::http::HeaderValue;
+use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Render, ScrollHandle, SharedString, StyledText, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, HighlightStyle,
+    KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, StyledText, Window,
+    WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use rustcord::discord::{
     self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
@@ -34,6 +41,8 @@ const AUTHOR_COLORS: [u32; 8] = [
     0xf23f43, 0xf0b232, 0x23a55a, 0x00a8fc, 0x5865f2, 0xeb459e, 0x9b59b6, 0xe67e22,
 ];
 
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 const TYPING_TIMEOUT: Duration = Duration::from_secs(8);
 const TYPING_THROTTLE: Duration = Duration::from_secs(8);
 const HISTORY_PAGE: u32 = 50;
@@ -43,6 +52,95 @@ fn author_color(id: &str) -> u32 {
         .bytes()
         .fold(0u32, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as u32));
     AUTHOR_COLORS[hash as usize % AUTHOR_COLORS.len()]
+}
+
+/// gpui resolves `img("https://...")` through a global http client. the app
+/// doesn't ship one, so back it with the reqwest client we already pull in.
+struct ReqwestHttpClient {
+    http: reqwest::Client,
+    user_agent: HeaderValue,
+    /// gpui polls its loader on its own executor, and reqwest needs a tokio
+    /// reactor, so requests are handed to this runtime.
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl ReqwestHttpClient {
+    fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("failed to build http client");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build http runtime");
+        Self {
+            http,
+            user_agent: HeaderValue::from_static(USER_AGENT),
+            runtime: Arc::new(runtime),
+        }
+    }
+}
+
+impl HttpClient for ReqwestHttpClient {
+    fn type_name(&self) -> &'static str {
+        "reqwest"
+    }
+
+    fn user_agent(&self) -> Option<&HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn send(
+        &self,
+        request: Request<AsyncBody>,
+    ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+        let http = self.http.clone();
+        let (sender, receiver) = async_channel::bounded(1);
+
+        self.runtime.spawn(async move {
+            let result = async move {
+                let (parts, mut body) = request.into_parts();
+                let mut payload = Vec::new();
+                body.read_to_end(&mut payload).await?;
+
+                let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())?;
+                let mut outgoing = http.request(method, parts.uri.to_string());
+                for (name, value) in parts.headers.iter() {
+                    outgoing = outgoing.header(name.as_str(), value.as_bytes());
+                }
+                if !payload.is_empty() {
+                    outgoing = outgoing.body(payload);
+                }
+
+                let response = outgoing.send().await?;
+                let status = response.status();
+                let headers = response.headers().clone();
+                let bytes = response.bytes().await?;
+
+                let mut builder = Response::builder().status(status.as_u16());
+                for (name, value) in headers.iter() {
+                    builder = builder.header(name.as_str(), value.as_bytes());
+                }
+                Ok(builder.body(AsyncBody::from_bytes(bytes))?)
+            }
+            .await;
+            let _ = sender.send(result).await;
+        });
+
+        async move {
+            receiver
+                .recv()
+                .await
+                .map_err(|_| anyhow::anyhow!("http request was dropped"))?
+        }
+        .boxed()
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        None
+    }
 }
 
 fn push_unique(messages: &mut Vec<Message>, message: Message) {
@@ -74,6 +172,36 @@ struct VoiceMember {
     muted: bool,
 }
 
+struct MemberEntry {
+    name: String,
+    status: String,
+}
+
+fn normalize_status(status: &str) -> String {
+    match status {
+        "online" | "idle" | "dnd" | "offline" => status.to_string(),
+        _ => "offline".to_string(),
+    }
+}
+
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "online" => 0,
+        "idle" => 1,
+        "dnd" => 2,
+        _ => 3,
+    }
+}
+
+fn status_color(status: &str) -> u32 {
+    match status {
+        "online" => 0x23a55a,
+        "idle" => 0xf0b232,
+        "dnd" => 0xf23f43,
+        _ => 0x80848e,
+    }
+}
+
 struct Rustcord {
     user: Option<User>,
     guilds: Vec<Guild>,
@@ -85,12 +213,18 @@ struct Rustcord {
     unread: HashMap<String, usize>,
     /// guild id -> voice channel id -> who is connected
     voice: HashMap<String, HashMap<String, Vec<VoiceMember>>>,
+    /// guild id -> member id -> name/status, capped per guild
+    members: HashMap<String, HashMap<String, MemberEntry>>,
+    /// channel id -> when we last acked it, so acks stay under the rate limit
+    last_ack: HashMap<String, Instant>,
     typing: HashMap<String, (String, Instant)>,
     selected_message: Option<String>,
     replying_to: Option<ReplyTarget>,
     editing: Option<(String, String)>,
     last_typing: Instant,
     input: String,
+    /// byte index of the edit cursor inside `input`
+    cursor: usize,
     input_focus: FocusHandle,
     messages_scroll: ScrollHandle,
     commands: Option<Sender<Command>>,
@@ -120,12 +254,15 @@ impl Rustcord {
             messages: HashMap::new(),
             unread: HashMap::new(),
             voice: HashMap::new(),
+            members: HashMap::new(),
+            last_ack: HashMap::new(),
             typing: HashMap::new(),
             selected_message: None,
             replying_to: None,
             editing: None,
             last_typing: Instant::now() - TYPING_THROTTLE,
             input: String::new(),
+            cursor: 0,
             input_focus,
             messages_scroll: ScrollHandle::new(),
             commands: None,
@@ -163,6 +300,8 @@ impl Rustcord {
 
         self.commands = Some(command_tx);
         self.voice.clear();
+        self.members.clear();
+        self.last_ack.clear();
         self.login_open = true;
         self.connecting = true;
         self.login_error = None;
@@ -217,10 +356,13 @@ impl Rustcord {
         self.unread.clear();
         self.typing.clear();
         self.voice.clear();
+        self.members.clear();
+        self.last_ack.clear();
         self.selected_message = None;
         self.replying_to = None;
         self.editing = None;
         self.input.clear();
+        self.cursor = 0;
         self.token_input.clear();
         self.login_open = true;
         self.login_error = None;
@@ -292,6 +434,7 @@ impl Rustcord {
                 self.unread.remove(&channel_id);
                 if selected {
                     self.messages_scroll.scroll_to_bottom();
+                    self.ack_current();
                 }
             }
             Event::OlderMessages {
@@ -329,6 +472,7 @@ impl Rustcord {
 
                 if selected {
                     self.messages_scroll.scroll_to_bottom();
+                    self.ack_current();
                 } else if !mine {
                     *self.unread.entry(channel_id).or_default() += 1;
                 }
@@ -340,6 +484,7 @@ impl Rustcord {
                 push_unique(entry, message);
                 if selected {
                     self.messages_scroll.scroll_to_bottom();
+                    self.ack_current();
                 }
             }
             Event::MessageUpdated(message) => {
@@ -478,6 +623,75 @@ impl Rustcord {
                     });
                 }
             }
+            Event::GuildMembers {
+                guild_id,
+                members,
+                presences,
+            } => {
+                let mut roster: HashMap<String, MemberEntry> = HashMap::new();
+                for member in members.into_iter().take(500) {
+                    let Some(user) = member.user else {
+                        continue;
+                    };
+                    let name = member
+                        .nick
+                        .filter(|nick| !nick.is_empty())
+                        .unwrap_or_else(|| user.display_name().to_string());
+                    roster.insert(
+                        user.id,
+                        MemberEntry {
+                            name,
+                            status: "offline".to_string(),
+                        },
+                    );
+                }
+                for presence in presences {
+                    let entry =
+                        roster
+                            .entry(presence.user.id.clone())
+                            .or_insert_with(|| MemberEntry {
+                                name: presence.user.display_name().to_string(),
+                                status: "offline".to_string(),
+                            });
+                    entry.status = normalize_status(&presence.status);
+                }
+                self.members.insert(guild_id, roster);
+            }
+            Event::PresenceUpdated(presence) => {
+                let Some(guild_id) = presence.guild_id.clone() else {
+                    return;
+                };
+                let roster = self.members.entry(guild_id).or_default();
+                let entry = roster
+                    .entry(presence.user.id.clone())
+                    .or_insert_with(|| MemberEntry {
+                        name: presence.user.display_name().to_string(),
+                        status: "offline".to_string(),
+                    });
+                entry.status = normalize_status(&presence.status);
+            }
+            Event::MemberAdded { guild_id, member }
+            | Event::MemberUpdated { guild_id, member } => {
+                let Some(user) = member.user else {
+                    return;
+                };
+                let name = member
+                    .nick
+                    .filter(|nick| !nick.is_empty())
+                    .unwrap_or_else(|| user.display_name().to_string());
+                let roster = self.members.entry(guild_id).or_default();
+                let status = roster
+                    .get(&user.id)
+                    .map(|entry| entry.status.clone())
+                    .unwrap_or_else(|| "offline".to_string());
+                roster.insert(user.id, MemberEntry { name, status });
+            }
+            Event::MemberRemoved { guild_id, user_id } => {
+                if let Some(roster) = self.members.get_mut(&guild_id) {
+                    roster.remove(&user_id);
+                }
+            }
+            Event::ChannelAcked { .. } => {}
             Event::Typing {
                 channel_id,
                 user_id,
@@ -558,7 +772,37 @@ impl Rustcord {
             });
         } else {
             self.messages_scroll.scroll_to_bottom();
+            self.ack_current();
         }
+    }
+
+    /// Tells discord the channel is read so badges clear on other clients.
+    /// Throttled per channel, discord rate limits acks.
+    fn ack_current(&mut self) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        let Some(message_id) = self
+            .messages
+            .get(&channel_id)
+            .and_then(|messages| messages.last())
+            .map(|message| message.id.clone())
+        else {
+            return;
+        };
+        let recent = self
+            .last_ack
+            .get(&channel_id)
+            .map(|at| at.elapsed() < Duration::from_secs(5))
+            .unwrap_or(false);
+        if recent {
+            return;
+        }
+        self.last_ack.insert(channel_id.clone(), Instant::now());
+        self.send_command(Command::AckChannel {
+            channel_id,
+            message_id,
+        });
     }
 
     fn select_guild(&mut self, guild_id: String) {
@@ -627,6 +871,7 @@ impl Rustcord {
     fn reply_to(&mut self, message: &Message) {
         self.editing = None;
         self.input.clear();
+        self.cursor = 0;
         let body = if message.content.trim().is_empty() {
             message
                 .attachments
@@ -650,11 +895,13 @@ impl Rustcord {
         self.replying_to = None;
         self.editing = Some((channel_id, message.id.clone()));
         self.input = message.content.clone();
+        self.cursor = self.input.len();
     }
 
     fn cancel_edit(&mut self) {
         if self.editing.take().is_some() {
             self.input.clear();
+            self.cursor = 0;
         }
     }
 
@@ -749,6 +996,29 @@ impl Rustcord {
         cx.notify();
     }
 
+    fn insert_input(&mut self, text: &str) {
+        self.cursor = self.cursor.min(self.input.len());
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn prev_boundary(&self) -> usize {
+        self.input[..self.cursor.min(self.input.len())]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self) -> usize {
+        let cursor = self.cursor.min(self.input.len());
+        self.input[cursor..]
+            .chars()
+            .next()
+            .map(|c| cursor + c.len_utf8())
+            .unwrap_or(self.input.len())
+    }
+
     fn on_composer_key(
         &mut self,
         event: &KeyDownEvent,
@@ -761,16 +1031,19 @@ impl Rustcord {
 
         if paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.input
-                    .push_str(text.replace('\n', " ").trim());
+                self.insert_input(&text);
             }
             self.maybe_send_typing();
         } else {
             match keystroke.key.as_str() {
                 "enter" => {
-                    self.send_input();
-                    cx.notify();
-                    return;
+                    if keystroke.modifiers.shift {
+                        self.insert_input("\n");
+                    } else {
+                        self.send_input();
+                        cx.notify();
+                        return;
+                    }
                 }
                 "escape" => {
                     self.cancel_edit();
@@ -780,13 +1053,23 @@ impl Rustcord {
                     return;
                 }
                 "backspace" => {
-                    self.input.pop();
+                    let start = self.prev_boundary();
+                    self.input.replace_range(start..self.cursor.min(self.input.len()), "");
+                    self.cursor = start;
                 }
-                "space" => self.input.push(' '),
+                "delete" => {
+                    let end = self.next_boundary();
+                    self.input.replace_range(self.cursor.min(self.input.len())..end, "");
+                }
+                "left" => self.cursor = self.prev_boundary(),
+                "right" => self.cursor = self.next_boundary(),
+                "home" => self.cursor = 0,
+                "end" => self.cursor = self.input.len(),
+                "space" => self.insert_input(" "),
                 _ => {
                     if let Some(text) = keystroke.key_char.as_ref() {
                         if !keystroke.modifiers.control && !keystroke.modifiers.platform {
-                            self.input.push_str(text);
+                            self.insert_input(text);
                         }
                     }
                 }
@@ -807,6 +1090,7 @@ impl Rustcord {
             return;
         }
         self.input.clear();
+        self.cursor = 0;
 
         if let Some((edit_channel, message_id)) = self.editing.take() {
             if edit_channel == channel_id {
@@ -1033,10 +1317,16 @@ impl Rustcord {
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
                         this.select_guild(guild_id.clone());
                     }))
-                    .child(if guild.initials().is_empty() {
-                        "?".to_string()
-                    } else {
-                        guild.initials()
+                    .overflow_hidden()
+                    .child(match guild.icon_url(96) {
+                        Some(url) => div().child(img(url).size(px(48.))).into_any_element(),
+                        None => div()
+                            .child(if guild.initials().is_empty() {
+                                "?".to_string()
+                            } else {
+                                guild.initials()
+                            })
+                            .into_any_element(),
                     })
             }))
     }
@@ -1336,6 +1626,19 @@ impl Rustcord {
         }
 
         for attachment in &message.attachments {
+            if attachment.is_image() && !attachment.url.is_empty() {
+                column = column.child(
+                    div()
+                        .max_w(px(420.))
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .child(
+                            img(attachment.url.clone())
+                                .max_w(px(420.))
+                                .max_h(px(320.)),
+                        ),
+                );
+            }
             let label = if attachment.is_image() {
                 format!(
                     "[image] {}  ·  {}",
@@ -1431,19 +1734,22 @@ impl Rustcord {
                     .child(message.short_time().get(..5).unwrap_or("").to_string()),
             );
         } else {
-            row = row.pt_2().pb_1().child(
-                div()
-                    .size(px(38.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(color))
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
-                    .child(message.author.initials()),
-            );
+            let avatar = div()
+                .size(px(38.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(color))
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff));
+            let avatar = match message.author.avatar_url(64) {
+                Some(url) => avatar.child(img(url).size(px(38.))),
+                None => avatar.child(message.author.initials()),
+            };
+            row = row.pt_2().pb_1().child(avatar);
         }
 
         let mut body = div().flex().flex_col().flex_1().gap_1();
@@ -1551,9 +1857,20 @@ impl Rustcord {
             };
             body = body.child(
                 div()
+                    .max_w(px(360.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .child(
+                        img(image.url.clone())
+                            .max_w(px(360.))
+                            .max_h(px(280.)),
+                    ),
+            );
+            body = body.child(
+                div()
                     .text_xs()
-                    .text_color(rgb(LINK))
-                    .child(format!("[image]{size}")),
+                    .text_color(rgb(MUTED))
+                    .child(format!("{}{size}", image.url)),
             );
         }
         if let Some(footer) = embed.footer.as_ref().filter(|footer| !footer.text.is_empty()) {
@@ -1663,6 +1980,98 @@ impl Rustcord {
         );
 
         Some(bar.into_any_element())
+    }
+
+    fn render_members(&self) -> impl IntoElement {
+        let guild_id = self.selected_guild.clone().unwrap_or_default();
+        let mut entries: Vec<(String, String)> = self
+            .members
+            .get(&guild_id)
+            .map(|roster| {
+                roster
+                    .values()
+                    .map(|entry| (entry.name.clone(), entry.status.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort_by(|a, b| {
+            status_rank(&a.1)
+                .cmp(&status_rank(&b.1))
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        let online = entries.iter().filter(|(_, status)| status != "offline").count();
+        let total = entries.len();
+        let header = if total == 0 {
+            "members".to_string()
+        } else {
+            format!("members — {online}/{total}")
+        };
+
+        let mut roster: Vec<AnyElement> = Vec::new();
+        if total == 0 {
+            roster.push(
+                div()
+                    .px_1()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("no members loaded")
+                    .into_any_element(),
+            );
+        }
+        for (index, (name, status)) in entries.into_iter().enumerate() {
+            roster.push(
+                div()
+                    .id(SharedString::from(format!("member-{index}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .py_1()
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(status_color(&status))))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if status == "offline" {
+                                rgb(MUTED)
+                            } else {
+                                rgb(TEXT)
+                            })
+                            .child(name),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(200.))
+            .h_full()
+            .bg(rgb(BG_SIDEBAR))
+            .child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BG_RAIL))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(MUTED))
+                    .child(header),
+            )
+            .child(
+                div()
+                    .id("members")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .p_2()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .children(roster),
+            )
     }
 
     fn render_messages(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1855,6 +2264,36 @@ impl Rustcord {
                 .unwrap_or_else(|| "pick a channel first".to_string())
         };
 
+        let showing_placeholder = self.input.is_empty() && !focused;
+        let mut display = if showing_placeholder {
+            placeholder
+        } else {
+            self.input.clone()
+        };
+        let caret = if focused { "│" } else { "" };
+        let caret_start = self.cursor.min(display.len());
+        if !caret.is_empty() {
+            display.insert_str(caret_start, caret);
+        }
+        let mut text_style = window.text_style();
+        text_style.color = if showing_placeholder {
+            rgb(MUTED).into()
+        } else {
+            rgb(TEXT).into()
+        };
+        text_style.font_weight = FontWeight::NORMAL;
+        let highlights = if caret.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                caret_start..caret_start + caret.len(),
+                HighlightStyle {
+                    color: Some(rgb(ACCENT).into()),
+                    ..Default::default()
+                },
+            )]
+        };
+
         div()
             .p_3()
             .child(
@@ -1877,26 +2316,15 @@ impl Rustcord {
                                 MouseButton::Left,
                                 cx.listener(|this, _: &gpui::MouseDownEvent, window, _cx| {
                                     window.focus(&this.input_focus);
+                                    this.cursor = this.input.len();
                                 }),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(if self.input.is_empty() {
-                                        rgb(MUTED)
-                                    } else {
-                                        rgb(TEXT)
-                                    })
-                                    .child(if self.input.is_empty() {
-                                        placeholder
-                                    } else {
-                                        self.input.clone()
-                                    }),
-                            )
-                            .when(focused, |this| {
-                                this.child(div().w(px(2.)).h(px(16.)).bg(rgb(TEXT)))
-                            }),
+                                div().flex_1().text_sm().child(
+                                    StyledText::new(display)
+                                        .with_default_highlights(&text_style, highlights),
+                                ),
+                            ),
                     )
                     .when_some(self.replying_to.as_ref(), |this, target| {
                         this.child(
@@ -1940,6 +2368,11 @@ impl Render for Rustcord {
             return self.render_login(window, cx).into_any_element();
         }
 
+        let members = self
+            .selected_guild
+            .is_some()
+            .then(|| self.render_members());
+
         div()
             .flex()
             .flex_row()
@@ -1949,6 +2382,7 @@ impl Render for Rustcord {
             .child(self.render_rail(cx))
             .child(self.render_channels(cx))
             .child(self.render_messages(window, cx))
+            .when_some(members, |this, members| this.child(members))
             .into_any_element()
     }
 }
@@ -1982,6 +2416,7 @@ fn token_path() -> Option<std::path::PathBuf> {
 fn main() {
     discord::install_crypto_provider();
     Application::new().run(|cx: &mut App| {
+        cx.set_http_client(Arc::new(ReqwestHttpClient::new()));
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1997,4 +2432,33 @@ fn main() {
         .expect("failed to open window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use std::task::Poll;
+
+    /// the gui only loads images after login, so this checks the http plumbing
+    /// by hand. ignored because it needs the network.
+    #[test]
+    #[ignore = "hits the network"]
+    fn http_client_fetches_an_avatar() {
+        let client = ReqwestHttpClient::new();
+        let request = Request::builder()
+            .uri("https://cdn.discordapp.com/embed/avatars/0.png")
+            .body(AsyncBody::empty())
+            .unwrap();
+        let mut future = Box::pin(client.send(request));
+        let waker = futures_util::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        let response = loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.expect("request failed"),
+                Poll::Pending => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers()["content-type"], "image/png");
+    }
 }

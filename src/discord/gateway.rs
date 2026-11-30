@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use super::Event;
-use super::model::{Emoji, Message, User, VoiceState};
+use super::model::{Emoji, GuildMember, Message, Presence, User, VoiceState};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -271,11 +271,9 @@ async fn connect_and_run(
                                 }
                             }
                             "GUILD_CREATE" => {
+                                if let Some(guild_id) = data["id"].as_str() {
                                 // this is the only place the initial voice roster arrives
-                                if let (Some(guild_id), Some(states)) = (
-                                    data["id"].as_str(),
-                                    data["voice_states"].as_array(),
-                                ) {
+                                if let Some(states) = data["voice_states"].as_array() {
                                     let states: Vec<VoiceState> = states
                                         .iter()
                                         .filter_map(|state| {
@@ -286,6 +284,82 @@ async fn connect_and_run(
                                         .send(Event::VoiceStates {
                                             guild_id: guild_id.to_string(),
                                             states,
+                                        })
+                                        .await;
+                                }
+                                // member list + statuses for the sidebar
+                                let members: Vec<GuildMember> = data["members"]
+                                    .as_array()
+                                    .map(|members| {
+                                        members
+                                            .iter()
+                                            .filter_map(|member| {
+                                                serde_json::from_value::<GuildMember>(
+                                                    member.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let presences: Vec<Presence> = data["presences"]
+                                    .as_array()
+                                    .map(|presences| {
+                                        presences
+                                            .iter()
+                                            .filter_map(|presence| {
+                                                serde_json::from_value::<Presence>(
+                                                    presence.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let _ = events
+                                    .send(Event::GuildMembers {
+                                        guild_id: guild_id.to_string(),
+                                        members,
+                                        presences,
+                                    })
+                                    .await;
+                                }
+                            }
+                            "PRESENCE_UPDATE" => {
+                                if let Ok(presence) =
+                                    serde_json::from_value::<Presence>(data.clone())
+                                {
+                                    let _ = events.send(Event::PresenceUpdated(presence)).await;
+                                }
+                            }
+                            "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
+                                if let (Some(guild_id), Ok(member)) = (
+                                    data["guild_id"].as_str(),
+                                    serde_json::from_value::<GuildMember>(data.clone()),
+                                ) {
+                                    let event = if event_name.ends_with("ADD") {
+                                        Event::MemberAdded {
+                                            guild_id: guild_id.to_string(),
+                                            member,
+                                        }
+                                    } else {
+                                        Event::MemberUpdated {
+                                            guild_id: guild_id.to_string(),
+                                            member,
+                                        }
+                                    };
+                                    let _ = events.send(event).await;
+                                }
+                            }
+                            "GUILD_MEMBER_REMOVE" => {
+                                if let (Some(guild_id), Some(user_id)) = (
+                                    data["guild_id"].as_str(),
+                                    data["user"]["id"].as_str(),
+                                ) {
+                                    let _ = events
+                                        .send(Event::MemberRemoved {
+                                            guild_id: guild_id.to_string(),
+                                            user_id: user_id.to_string(),
                                         })
                                         .await;
                                 }

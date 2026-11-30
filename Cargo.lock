@@ -4608,6 +4608,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "bytes",
  "futures-util",
  "gpui",
  "reqwest",

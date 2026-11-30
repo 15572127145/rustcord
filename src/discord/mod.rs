@@ -5,7 +5,7 @@ pub mod model;
 use async_channel::{Receiver, Sender};
 
 use api::Api;
-use model::{Channel, Emoji, Guild, Message, User, VoiceState};
+use model::{Channel, Emoji, Guild, GuildMember, Message, Presence, User, VoiceState};
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -18,6 +18,7 @@ pub enum Command {
     EditMessage { channel_id: String, message_id: String, content: String },
     DeleteMessage { channel_id: String, message_id: String },
     SendTyping(String),
+    AckChannel { channel_id: String, message_id: String },
     AddReaction { channel_id: String, message_id: String, emoji: String },
     RemoveReaction { channel_id: String, message_id: String, emoji: String },
 }
@@ -53,6 +54,18 @@ pub enum Event {
     /// full voice roster of a guild, from `GUILD_CREATE`
     VoiceStates { guild_id: String, states: Vec<VoiceState> },
     VoiceStateUpdated(VoiceState),
+    /// initial member list and presence snapshot, from `GUILD_CREATE`
+    GuildMembers {
+        guild_id: String,
+        members: Vec<GuildMember>,
+        presences: Vec<Presence>,
+    },
+    PresenceUpdated(Presence),
+    MemberAdded { guild_id: String, member: GuildMember },
+    MemberUpdated { guild_id: String, member: GuildMember },
+    MemberRemoved { guild_id: String, user_id: String },
+    /// the current channel was read up to `message_id`
+    ChannelAcked { channel_id: String },
     Error(String),
     LoginFailed(String),
     Status(String),
@@ -179,6 +192,13 @@ async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
                 })
             }),
         Command::SendTyping(channel_id) => api.send_typing(&channel_id).await.map(|()| None),
+        Command::AckChannel {
+            channel_id,
+            message_id,
+        } => api
+            .ack_message(&channel_id, &message_id)
+            .await
+            .map(|()| Some(Event::ChannelAcked { channel_id })),
         Command::AddReaction {
             channel_id,
             message_id,

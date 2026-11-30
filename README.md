@@ -18,8 +18,13 @@ yes this is slop, no i don't care
   links, mentions, plus embeds and attachment listings
 - date dividers, author grouping, replies, edited markers, reaction chips
 - click a message for reply / edit / delete / react; type with a live typing indicator
+- member list for the selected server with presence dots (online/idle/dnd/offline)
+- avatars, guild icons, attached images and embed images are fetched and rendered
 - voice channels show who is connected and whether they are muted (no audio, this is not
   a voice client)
+- read state is pushed to discord when you open a channel, so badges clear elsewhere
+- the composer supports a cursor: arrows/home/end, backspace/delete, shift+enter for a
+  new line
 
 ## warning
 

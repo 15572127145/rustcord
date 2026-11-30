@@ -94,6 +94,15 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   `with_default_highlights`, so the parent div's text size still applies.
 - typing indicators are stored with an `Instant` and filtered against `TYPING_TIMEOUT`;
   outgoing typing is throttled by `TYPING_THROTTLE`.
+- images are plain `img("https://...")` elements. gpui needs a global http client for
+  those, so `main` installs `ReqwestHttpClient` (in `main.rs`) via `set_http_client`.
+  without it every image silently fails.
+- the member panel is fed by `GuildMembers` (from `GUILD_CREATE`), `PresenceUpdated`,
+  `MemberAdded/Updated/Removed`. rosters are capped at 500 members per guild.
+- `Rustcord::ack_current` POSTs a read ack (throttled to one per channel per 5s) so other
+  discord clients clear their badges.
+- the composer keeps a byte cursor (`Rustcord::cursor`); when editing it insert at the
+  cursor, never at the end of the string.
 
 ## tokens
 

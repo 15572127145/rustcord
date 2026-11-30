@@ -111,6 +111,18 @@ fn main() {
                     Event::VoiceStates { guild_id, states } => {
                         println!("voice roster for {guild_id}: {} states", states.len());
                     }
+                    Event::GuildMembers {
+                        guild_id, members, ..
+                    } => {
+                        println!("members for {guild_id}: {}", members.len());
+                    }
+                    Event::PresenceUpdated(presence) => {
+                        println!(
+                            "presence: {} {}",
+                            presence.user.display_name(),
+                            presence.status
+                        );
+                    }
                     Event::VoiceStateUpdated(state) => {
                         println!(
                             "voice state: user {} -> channel {:?}",

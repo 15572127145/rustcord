@@ -10,6 +10,8 @@ pub struct User {
     pub discriminator: Option<String>,
     #[serde(default)]
     pub bot: bool,
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 impl User {
@@ -26,6 +28,14 @@ impl User {
             .next()
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// CDN url for the avatar, if the account has one.
+    pub fn avatar_url(&self, size: u16) -> Option<String> {
+        self.avatar
+            .as_ref()
+            .filter(|hash| !hash.is_empty())
+            .map(|hash| format!("https://cdn.discordapp.com/avatars/{}/{hash}.png?size={size}", self.id))
     }
 }
 
@@ -45,6 +55,13 @@ impl Guild {
             .take(2)
             .collect::<String>()
             .to_uppercase()
+    }
+
+    pub fn icon_url(&self, size: u16) -> Option<String> {
+        self.icon
+            .as_ref()
+            .filter(|hash| !hash.is_empty())
+            .map(|hash| format!("https://cdn.discordapp.com/icons/{}/{hash}.png?size={size}", self.id))
     }
 }
 
@@ -259,6 +276,8 @@ pub struct GuildMember {
     pub nick: Option<String>,
     #[serde(default)]
     pub user: Option<User>,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 impl GuildMember {
@@ -268,6 +287,15 @@ impl GuildMember {
             .filter(|nick| !nick.is_empty())
             .or_else(|| self.user.as_ref().map(|user| user.display_name().to_string()))
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Presence {
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    pub user: User,
+    #[serde(default)]
+    pub status: String,
 }
 
 /// One entry of `VOICE_STATE_UPDATE` or of a guild's `voice_states`. there is no

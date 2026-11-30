@@ -208,6 +208,16 @@ impl Api {
         .await
     }
 
+    /// Marks the channel read up to `message_id` so other clients drop their badge.
+    pub async fn ack_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        self.send_unit(
+            reqwest::Method::POST,
+            &format!("/channels/{channel_id}/messages/{message_id}/ack"),
+            Some(json!({})),
+        )
+        .await
+    }
+
     pub async fn add_reaction(
         &self,
         channel_id: &str,
