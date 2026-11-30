@@ -23,7 +23,7 @@ use gpui::{
 };
 use rustcord::discord::{
     self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
-    model::Message, model::Relationship, model::User,
+    model::GuildFolder, model::Message, model::Relationship, model::Role, model::User,
 };
 
 const BG_MAIN: u32 = 0x313338;
@@ -174,8 +174,10 @@ struct VoiceMember {
 }
 
 struct MemberEntry {
+    user_id: String,
     name: String,
     status: String,
+    roles: Vec<String>,
 }
 
 fn normalize_status(status: &str) -> String {
@@ -216,6 +218,12 @@ struct Rustcord {
     voice: HashMap<String, HashMap<String, Vec<VoiceMember>>>,
     /// guild id -> member id -> name/status, capped per guild
     members: HashMap<String, HashMap<String, MemberEntry>>,
+    /// guild id -> role definitions, for colors
+    roles: HashMap<String, Vec<Role>>,
+    folders: Vec<GuildFolder>,
+    collapsed_folders: HashSet<i64>,
+    /// forum channel id -> posts (threads)
+    forum_threads: HashMap<String, Vec<Channel>>,
     /// channel id -> when we last acked it, so acks stay under the rate limit
     last_ack: HashMap<String, Instant>,
     friends: Vec<Relationship>,
@@ -224,6 +232,11 @@ struct Rustcord {
     friends_view: bool,
     search_open: bool,
     search_results: Option<(String, Vec<Message>)>,
+    emoji_picker: bool,
+    /// composer is in "type a path to upload" mode
+    attach_open: bool,
+    /// name, preview, channel id, when
+    toast: Option<(String, String, String, Instant)>,
     /// channels fetched from the api this session; a disk-cached channel is
     /// shown immediately but still refreshed once
     fresh: HashSet<String>,
@@ -269,12 +282,19 @@ impl Rustcord {
             unread: cached_unread,
             voice: HashMap::new(),
             members: HashMap::new(),
+            roles: HashMap::new(),
+            folders: Vec::new(),
+            collapsed_folders: HashSet::new(),
+            forum_threads: HashMap::new(),
             last_ack: HashMap::new(),
             friends: Vec::new(),
             threads: HashMap::new(),
             friends_view: false,
             search_open: false,
             search_results: None,
+            emoji_picker: false,
+            attach_open: false,
+            toast: None,
             fresh: HashSet::new(),
             dirty: false,
             last_save: Instant::now(),
@@ -339,6 +359,10 @@ impl Rustcord {
         self.commands = Some(command_tx);
         self.voice.clear();
         self.members.clear();
+        self.roles.clear();
+        self.folders.clear();
+        self.collapsed_folders.clear();
+        self.forum_threads.clear();
         self.last_ack.clear();
         self.fresh.clear();
         self.friends.clear();
@@ -346,6 +370,9 @@ impl Rustcord {
         self.friends_view = false;
         self.search_open = false;
         self.search_results = None;
+        self.emoji_picker = false;
+        self.attach_open = false;
+        self.toast = None;
         self.login_open = true;
         self.connecting = true;
         self.login_error = None;
@@ -454,6 +481,7 @@ impl Rustcord {
                 self.send_command(Command::FetchGuilds);
                 self.send_command(Command::FetchPrivateChannels);
                 self.send_command(Command::FetchRelationships);
+                self.send_command(Command::FetchUserSettings);
             }
             Event::Guilds(guilds) => {
                 self.guilds = guilds;
@@ -540,6 +568,16 @@ impl Rustcord {
                     .as_ref()
                     .map(|user| user.id == message.author.id)
                     .unwrap_or(false);
+                let author = message.author.display_name().to_string();
+                let body = if message.content.trim().is_empty() {
+                    message
+                        .attachments
+                        .first()
+                        .map(|attachment| attachment.filename.clone())
+                        .unwrap_or_else(|| "new message".to_string())
+                } else {
+                    preview(&message.content, 70)
+                };
 
                 // only grow a cache that was already loaded; an unloaded channel
                 // gets its history (including this message) on first open
@@ -555,7 +593,14 @@ impl Rustcord {
                     self.messages_scroll.scroll_to_bottom();
                     self.ack_current();
                 } else if !mine {
-                    *self.unread.entry(channel_id).or_default() += 1;
+                    *self.unread.entry(channel_id.clone()).or_default() += 1;
+                    let channel_name = self.channel_name_by_id(&channel_id);
+                    self.toast = Some((
+                        format!("{author} in {channel_name}"),
+                        body,
+                        channel_id.clone(),
+                        Instant::now(),
+                    ));
                 }
                 self.mark_dirty();
             }
@@ -727,10 +772,12 @@ impl Rustcord {
                         .filter(|nick| !nick.is_empty())
                         .unwrap_or_else(|| user.display_name().to_string());
                     roster.insert(
-                        user.id,
+                        user.id.clone(),
                         MemberEntry {
+                            user_id: user.id,
                             name,
                             status: "offline".to_string(),
+                            roles: member.roles,
                         },
                     );
                 }
@@ -739,8 +786,10 @@ impl Rustcord {
                         roster
                             .entry(presence.user.id.clone())
                             .or_insert_with(|| MemberEntry {
+                                user_id: presence.user.id.clone(),
                                 name: presence.user.display_name().to_string(),
                                 status: "offline".to_string(),
+                                roles: Vec::new(),
                             });
                     entry.status = normalize_status(&presence.status);
                 }
@@ -754,8 +803,10 @@ impl Rustcord {
                 let entry = roster
                     .entry(presence.user.id.clone())
                     .or_insert_with(|| MemberEntry {
+                        user_id: presence.user.id.clone(),
                         name: presence.user.display_name().to_string(),
                         status: "offline".to_string(),
+                        roles: Vec::new(),
                     });
                 entry.status = normalize_status(&presence.status);
             }
@@ -773,7 +824,15 @@ impl Rustcord {
                     .get(&user.id)
                     .map(|entry| entry.status.clone())
                     .unwrap_or_else(|| "offline".to_string());
-                roster.insert(user.id, MemberEntry { name, status });
+                roster.insert(
+                    user.id.clone(),
+                    MemberEntry {
+                        user_id: user.id,
+                        name,
+                        status,
+                        roles: member.roles,
+                    },
+                );
             }
             Event::MemberRemoved { guild_id, user_id } => {
                 if let Some(roster) = self.members.get_mut(&guild_id) {
@@ -799,6 +858,15 @@ impl Rustcord {
             }
             Event::SearchResults { query, messages } => {
                 self.search_results = Some((query, messages));
+            }
+            Event::GuildRoles { guild_id, roles } => {
+                self.roles.insert(guild_id, roles);
+            }
+            Event::GuildFolders(folders) => {
+                self.folders = folders;
+            }
+            Event::ForumThreads { channel_id, threads } => {
+                self.forum_threads.insert(channel_id, threads);
             }
             Event::Threads { guild_id, threads } => {
                 self.threads.insert(guild_id, threads);
@@ -892,14 +960,25 @@ impl Rustcord {
         self.cancel_edit();
         self.unread.remove(&channel_id);
         self.typing.remove(&channel_id);
-        if !self.fresh.contains(&channel_id) {
+        let forum = self
+            .channels
+            .iter()
+            .chain(self.threads.values().flatten())
+            .find(|channel| channel.id == channel_id)
+            .map(Channel::is_forum)
+            .unwrap_or(false);
+        if forum {
+            if !self.forum_threads.contains_key(&channel_id) {
+                self.send_command(Command::FetchForumThreads(channel_id.clone()));
+            }
+        } else if !self.fresh.contains(&channel_id) {
             // cached channels show immediately but still refresh once
             self.send_command(Command::FetchMessages {
                 channel_id: channel_id.clone(),
                 limit: HISTORY_PAGE,
             });
         }
-        if self.messages.contains_key(&channel_id) {
+        if !forum && self.messages.contains_key(&channel_id) {
             self.messages_scroll.scroll_to_bottom();
             self.ack_current();
         }
@@ -1073,14 +1152,7 @@ impl Rustcord {
     }
 
     fn add_default_reaction(&mut self, message: &Message) {
-        let Some(channel_id) = self.selected_channel.clone() else {
-            return;
-        };
-        self.send_command(Command::AddReaction {
-            channel_id,
-            message_id: message.id.clone(),
-            emoji: "👍".to_string(),
-        });
+        self.add_reaction(&message.id, "👍");
     }
 
     fn run_search(&mut self) {
@@ -1214,6 +1286,12 @@ impl Rustcord {
                         self.search_results = None;
                         self.input.clear();
                         self.cursor = 0;
+                    } else if self.attach_open {
+                        self.attach_open = false;
+                        self.input.clear();
+                        self.cursor = 0;
+                    } else if self.emoji_picker {
+                        self.emoji_picker = false;
                     } else {
                         self.cancel_edit();
                         self.replying_to = None;
@@ -1252,6 +1330,20 @@ impl Rustcord {
     }
 
     fn send_input(&mut self) {
+        if self.attach_open {
+            let path = self.input.trim().to_string();
+            let Some(channel_id) = self.selected_channel.clone() else {
+                return;
+            };
+            if path.is_empty() {
+                return;
+            }
+            self.input.clear();
+            self.cursor = 0;
+            self.attach_open = false;
+            self.send_command(Command::UploadFile { channel_id, path });
+            return;
+        }
         if self.search_open {
             self.run_search();
             return;
@@ -1304,6 +1396,41 @@ impl Rustcord {
 
     fn current_channel_name(&self) -> Option<String> {
         self.current_channel().map(Channel::display_name)
+    }
+
+    /// Highest-position colored role the member has, if any.
+    fn member_color(&self, guild_id: Option<&str>, user_id: &str) -> Option<u32> {
+        let guild_id = guild_id?;
+        let entry = self.members.get(guild_id)?.get(user_id)?;
+        let roles = self.roles.get(guild_id)?;
+        entry
+            .roles
+            .iter()
+            .filter_map(|role_id| roles.iter().find(|role| &role.id == role_id))
+            .filter(|role| role.color != 0)
+            .max_by_key(|role| role.position)
+            .map(|role| role.color)
+    }
+
+    fn channel_name_by_id(&self, channel_id: &str) -> String {
+        self.channels
+            .iter()
+            .chain(self.dms.iter())
+            .chain(self.threads.values().flatten())
+            .find(|channel| channel.id == channel_id)
+            .map(Channel::display_name)
+            .unwrap_or_else(|| "channel".to_string())
+    }
+
+    fn add_reaction(&mut self, message_id: &str, emoji: &str) {
+        let Some(channel_id) = self.selected_channel.clone() else {
+            return;
+        };
+        self.send_command(Command::AddReaction {
+            channel_id,
+            message_id: message_id.to_string(),
+            emoji: emoji.to_string(),
+        });
     }
 
     fn names_for(&self, channel_id: &str) -> Names {
@@ -1473,39 +1600,114 @@ impl Rustcord {
                     .child("DM"),
             )
             .child(div().w(px(32.)).h(px(1.)).bg(rgb(0x35373c)))
-            .children(self.guilds.iter().map(|guild| {
-                let selected = self.selected_guild.as_deref() == Some(guild.id.as_str());
-                let guild_id = guild.id.clone();
-                let guild_button_id = SharedString::from(format!("guild-{guild_id}"));
+            .children(self.rail_items(cx))
+    }
+
+    fn render_guild_button(&self, guild: &Guild, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected_guild.as_deref() == Some(guild.id.as_str());
+        let guild_id = guild.id.clone();
+        let guild_button_id = SharedString::from(format!("guild-{guild_id}"));
+        div()
+            .id(guild_button_id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(48.))
+            .rounded_full()
+            .when(selected, |this| this.bg(rgb(ACCENT)))
+            .when(!selected, |this| this.bg(rgb(BG_SIDEBAR)))
+            .text_color(rgb(TEXT))
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(ACCENT)))
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
+                this.select_guild(guild_id.clone());
+            }))
+            .overflow_hidden()
+            .child(match guild.icon_url(96) {
+                Some(url) => div().child(img(url).size(px(48.))).into_any_element(),
+                None => div()
+                    .child(if guild.initials().is_empty() {
+                        "?".to_string()
+                    } else {
+                        guild.initials()
+                    })
+                    .into_any_element(),
+            })
+            .into_any_element()
+    }
+
+    fn rail_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut placed: HashSet<String> = HashSet::new();
+
+        for folder in &self.folders {
+            let guilds: Vec<&Guild> = folder
+                .guild_ids
+                .iter()
+                .filter_map(|id| self.guilds.iter().find(|guild| &guild.id == id))
+                .collect();
+            if guilds.is_empty() {
+                continue;
+            }
+            for guild in &guilds {
+                placed.insert(guild.id.clone());
+            }
+
+            let collapsed = folder
+                .id
+                .map(|id| self.collapsed_folders.contains(&id))
+                .unwrap_or(false);
+            let folder_id = folder.id;
+            let label = folder
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(|name| name.chars().next().unwrap_or('?').to_uppercase().to_string())
+                .unwrap_or_else(|| "▣".to_string());
+            let tint = folder.color.filter(|color| *color != 0).unwrap_or(BG_SIDEBAR);
+            items.push(
                 div()
-                    .id(guild_button_id)
+                    .id(SharedString::from(format!("folder-{:?}", folder.id)))
                     .flex()
                     .items_center()
                     .justify_center()
                     .size(px(48.))
-                    .rounded_full()
-                    .when(selected, |this| this.bg(rgb(ACCENT)))
-                    .when(!selected, |this| this.bg(rgb(BG_SIDEBAR)))
+                    .rounded_lg()
+                    .bg(rgb(tint))
                     .text_color(rgb(TEXT))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(ACCENT)))
+                    .hover(|style| style.bg(rgb(BG_HOVER)))
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                        this.select_guild(guild_id.clone());
+                        if let Some(id) = folder_id {
+                            if !this.collapsed_folders.remove(&id) {
+                                this.collapsed_folders.insert(id);
+                            }
+                        }
                     }))
-                    .overflow_hidden()
-                    .child(match guild.icon_url(96) {
-                        Some(url) => div().child(img(url).size(px(48.))).into_any_element(),
-                        None => div()
-                            .child(if guild.initials().is_empty() {
-                                "?".to_string()
-                            } else {
-                                guild.initials()
-                            })
-                            .into_any_element(),
-                    })
-            }))
+                    .child(label)
+                    .into_any_element(),
+            );
+
+            if !collapsed {
+                for guild in guilds {
+                    items.push(self.render_guild_button(guild, cx));
+                }
+            }
+        }
+
+        for guild in self
+            .guilds
+            .iter()
+            .filter(|guild| !placed.contains(&guild.id))
+        {
+            items.push(self.render_guild_button(guild, cx));
+        }
+
+        items
     }
 
     fn render_channel_row(
@@ -1825,7 +2027,9 @@ impl Rustcord {
     ) -> AnyElement {
         let message_id = message.id.clone();
         let selected = self.selected_message.as_deref() == Some(message_id.as_str());
-        let color = author_color(&message.author.id);
+        let color = self
+            .member_color(self.selected_guild.as_deref(), &message.author.id)
+            .unwrap_or_else(|| author_color(&message.author.id));
 
         let mut text_style = window.text_style();
         text_style.color = rgb(TEXT).into();
@@ -2606,15 +2810,88 @@ impl Rustcord {
             .into_any_element()
     }
 
+    fn render_forum_posts(&self, channel_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let posts = self
+            .forum_threads
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if posts.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("no posts loaded. creating posts isn't supported yet.")
+                    .into_any_element(),
+            );
+        }
+        for (index, post) in posts.into_iter().enumerate() {
+            let thread_id = post.id.clone();
+            let thread = post.clone();
+            let name = post.display_name();
+            let select_id = thread_id.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("post-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_4()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2e3035)))
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, cx| {
+                            if let Some(guild_id) = this.selected_guild.clone() {
+                                let list = this.threads.entry(guild_id).or_default();
+                                if !list.iter().any(|item| item.id == thread_id) {
+                                    list.push(thread.clone());
+                                }
+                            }
+                            this.select_channel(select_id.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("forum post"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id("forum-posts")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_y_scroll()
+            .py_2()
+            .children(rows)
+            .into_any_element()
+    }
+
     fn render_members(&self) -> impl IntoElement {
         let guild_id = self.selected_guild.clone().unwrap_or_default();
-        let mut entries: Vec<(String, String)> = self
+        let mut entries: Vec<(String, String, Option<u32>)> = self
             .members
             .get(&guild_id)
             .map(|roster| {
                 roster
                     .values()
-                    .map(|entry| (entry.name.clone(), entry.status.clone()))
+                    .map(|entry| {
+                        (
+                            entry.name.clone(),
+                            entry.status.clone(),
+                            self.member_color(Some(&guild_id), &entry.user_id),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -2623,7 +2900,7 @@ impl Rustcord {
                 .cmp(&status_rank(&b.1))
                 .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
         });
-        let online = entries.iter().filter(|(_, status)| status != "offline").count();
+        let online = entries.iter().filter(|(_, status, _)| status != "offline").count();
         let total = entries.len();
         let header = if total == 0 {
             "members".to_string()
@@ -2643,7 +2920,7 @@ impl Rustcord {
                     .into_any_element(),
             );
         }
-        for (index, (name, status)) in entries.into_iter().enumerate() {
+        for (index, (name, status, color)) in entries.into_iter().enumerate() {
             roster.push(
                 div()
                     .id(SharedString::from(format!("member-{index}")))
@@ -2657,10 +2934,10 @@ impl Rustcord {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(if status == "offline" {
-                                rgb(MUTED)
-                            } else {
-                                rgb(TEXT)
+                            .text_color(match color {
+                                Some(color) => rgb(color),
+                                None if status == "offline" => rgb(MUTED),
+                                None => rgb(TEXT),
                             })
                             .child(name),
                     )
@@ -2727,6 +3004,21 @@ impl Rustcord {
 
         if self.friends_view {
             return self.render_friends_page(cx).into_any_element();
+        }
+
+        if let Some(channel) = self.current_channel() {
+            if channel.is_forum() && !self.search_open {
+                let channel_id = channel.id.clone();
+                let channel_name = channel.display_name();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .child(self.render_channel_header(channel_name, cx))
+                    .child(self.render_forum_posts(&channel_id, cx))
+                    .into_any_element();
+            }
         }
 
         let Some(channel_name) = self.current_channel_name() else {
@@ -2855,6 +3147,7 @@ impl Rustcord {
             .flex_1()
             .h_full()
             .child(self.render_channel_header(channel_name, cx))
+            .when_some(self.render_toast(cx), |this, toast| this.child(toast))
             .child(
                 div()
                     .id("messages")
@@ -2883,10 +3176,96 @@ impl Rustcord {
             .into_any_element()
     }
 
+    fn render_emoji_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        const EMOJI: [&str; 24] = [
+            "👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🎉", "🔥", "✅", "❌", "👀", "🙏", "💀",
+            "🤔", "😎", "🤝", "👌", "💯", "🚀", "☕", "🍕", "🐱", "✨",
+        ];
+        let target = self.selected_message().map(|message| message.id.clone());
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        for (index, emoji) in EMOJI.iter().enumerate() {
+            let emoji = emoji.to_string();
+            let label = emoji.clone();
+            let target = target.clone();
+            buttons.push(
+                div()
+                    .id(SharedString::from(format!("emoji-{index}")))
+                    .px_1()
+                    .py_1()
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_HOVER)))
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, cx| {
+                            match target.as_ref() {
+                                Some(message_id) => this.add_reaction(message_id, &emoji),
+                                None => this.insert_input(&emoji),
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_1()
+            .pt_1()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (title, body, channel_id, at) = self.toast.as_ref()?;
+        if at.elapsed() > Duration::from_secs(8) {
+            return None;
+        }
+        let title = title.clone();
+        let body = body.clone();
+        let channel_id = channel_id.clone();
+        Some(
+            div()
+                .id("toast")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mx_4()
+                .mb_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(BG_INPUT))
+                .cursor_pointer()
+                .on_click(cx.listener(
+                    move |this, _: &gpui::ClickEvent, _window, cx| {
+                        this.toast = None;
+                        this.select_channel(channel_id.clone());
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT))
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(body))
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.input_focus.is_focused(window);
         let editing = self.editing.is_some();
-        let placeholder = if self.search_open {
+        let placeholder = if self.attach_open {
+            "path to file — enter uploads it, esc cancels".to_string()
+        } else if self.search_open {
             self.current_channel_name()
                 .map(|name| format!("search {name} — enter runs it, esc closes"))
                 .unwrap_or_else(|| "search — enter runs it, esc closes".to_string())
@@ -2958,8 +3337,53 @@ impl Rustcord {
                                     StyledText::new(display)
                                         .with_default_highlights(&text_style, highlights),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .id("emoji-toggle")
+                                    .pl_2()
+                                    .text_xs()
+                                    .text_color(if self.emoji_picker {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(MUTED)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(
+                                        |this, _: &gpui::ClickEvent, _window, cx| {
+                                            this.emoji_picker = !this.emoji_picker;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child("emoji"),
+                            )
+                            .child(
+                                div()
+                                    .id("attach-toggle")
+                                    .pl_2()
+                                    .text_xs()
+                                    .text_color(if self.attach_open {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(MUTED)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(
+                                        |this, _: &gpui::ClickEvent, _window, cx| {
+                                            this.attach_open = !this.attach_open;
+                                            this.input.clear();
+                                            this.cursor = 0;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child("attach"),
                             ),
                     )
+                    .when(self.emoji_picker, |this| {
+                        this.child(self.render_emoji_picker(cx))
+                    })
                     .when_some(self.replying_to.as_ref(), |this, target| {
                         this.child(
                             div()

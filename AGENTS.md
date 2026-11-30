@@ -79,6 +79,13 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
 - active threads arrive in `GUILD_CREATE.threads` (not from `/guilds/{id}/channels`) and
   via `THREAD_CREATE/UPDATE/DELETE`. they live in `Rustcord::threads` keyed by guild and
   render under their `parent_id` channel; `current_channel` has to check that map too.
+- roles (`GUILD_CREATE.roles`), folders (`/users/@me/settings`), forum posts
+  (`/channels/{id}/threads`) and rate-limit buckets all feed small maps on `Rustcord`.
+  forums are read-only; posting a new forum post is not implemented.
+- uploads read a local path typed into the composer (`attach`), there is no file dialog.
+  the multipart call is in `api::upload_file`.
+- `api.rs` tracks `X-RateLimit-*` per `METHOD path` bucket and a global pause; when adding
+  a new request helper, go through `request`/`send` so it inherits that.
 - voice is **state only**: `GUILD_CREATE` carries the initial `voice_states` roster and
   `VOICE_STATE_UPDATE` patches it, which the ui keeps in `Rustcord::voice` and renders
   under voice channel rows. there is no rtp/webrtc code and there shouldn't be without a

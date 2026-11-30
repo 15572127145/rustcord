@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use reqwest::StatusCode;
@@ -11,10 +13,19 @@ const API_BASE: &str = "https://discord.com/api/v10";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_ATTEMPTS: usize = 3;
 
+/// What discord's `X-RateLimit-*` headers told us about one route.
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    remaining: u32,
+    reset_at: Option<Instant>,
+}
+
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
     token: String,
+    buckets: Arc<Mutex<HashMap<String, Bucket>>>,
+    global_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Api {
@@ -26,6 +37,71 @@ impl Api {
         Self {
             http,
             token: token.into(),
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+            global_until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Sleeps until the route's bucket (or a global limit) allows another call.
+    async fn wait_for_budget(&self, key: &str) {
+        let wait = {
+            let now = Instant::now();
+            let mut wait = self
+                .global_until
+                .lock()
+                .ok()
+                .and_then(|global| *global)
+                .filter(|until| *until > now)
+                .map(|until| until - now);
+
+            if let Ok(buckets) = self.buckets.lock() {
+                if let Some(bucket) = buckets.get(key) {
+                    if bucket.remaining == 0 {
+                        if let Some(reset) = bucket.reset_at.filter(|reset| *reset > now) {
+                            let bucket_wait = reset - now;
+                            wait = Some(wait.map_or(bucket_wait, |wait| wait.max(bucket_wait)));
+                        }
+                    }
+                }
+            }
+            wait
+        };
+
+        if let Some(wait) = wait {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn record_limits(&self, key: &str, response: &reqwest::Response) {
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+
+        let Some(remaining) = header("x-ratelimit-remaining").and_then(|value| value.parse().ok())
+        else {
+            return;
+        };
+        let reset_at = header("x-ratelimit-reset-after")
+            .and_then(|value| value.parse::<f64>().ok())
+            .map(|seconds| Instant::now() + Duration::from_secs_f64(seconds.min(60.0)));
+
+        if header("x-ratelimit-global") == Some("true") {
+            if let Ok(mut global) = self.global_until.lock() {
+                *global = reset_at;
+            }
+        }
+
+        if let Ok(mut buckets) = self.buckets.lock() {
+            buckets.insert(
+                key.to_string(),
+                Bucket {
+                    remaining,
+                    reset_at,
+                },
+            );
         }
     }
 
@@ -35,7 +111,10 @@ impl Api {
         path: &str,
         body: Option<Value>,
     ) -> Result<String> {
+        let key = format!("{} {path}", method.as_str());
         for attempt in 1..=MAX_ATTEMPTS {
+            self.wait_for_budget(&key).await;
+
             let mut request = self
                 .http
                 .request(method.clone(), format!("{API_BASE}{path}"))
@@ -46,6 +125,7 @@ impl Api {
 
             let response = request.send().await.context("request failed")?;
             let status = response.status();
+            self.record_limits(&key, &response);
             let text = response.text().await.unwrap_or_default();
 
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -57,6 +137,11 @@ impl Api {
                     bail!("rate limited by discord ({retry_after:.1}s)");
                 }
                 let wait = Duration::from_secs_f64(retry_after.min(5.0));
+                if text.contains("\"global\": true") || text.contains("\"global\":true") {
+                    if let Ok(mut global) = self.global_until.lock() {
+                        *global = Some(Instant::now() + wait);
+                    }
+                }
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -199,6 +284,37 @@ impl Api {
         .await
     }
 
+    /// Public (archived or active) threads of a forum channel.
+    pub async fn forum_threads(&self, channel_id: &str) -> Result<Vec<Channel>> {
+        let response: serde_json::Value = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/channels/{channel_id}/threads?limit=25"),
+                None,
+            )
+            .await?;
+        Ok(response["threads"]
+            .as_array()
+            .map(|threads| {
+                threads
+                    .iter()
+                    .filter_map(|thread| serde_json::from_value::<Channel>(thread.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Guild folders + guild order live in the user settings blob.
+    pub async fn user_settings(&self) -> Result<Vec<serde_json::Value>> {
+        let response: serde_json::Value = self
+            .send(reqwest::Method::GET, "/users/@me/settings", None)
+            .await?;
+        Ok(response["guild_folders"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     pub async fn relationships(&self) -> Result<Vec<Relationship>> {
         self.send(reqwest::Method::GET, "/users/@me/relationships", None)
             .await
@@ -272,6 +388,43 @@ impl Api {
             query,
         )
         .await
+    }
+
+    /// Uploads one local file with an empty message body.
+    pub async fn upload_file(&self, channel_id: &str, path: &str) -> Result<Message> {
+        let path = std::path::Path::new(path);
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("could not read {path:?}"))?;
+
+        let payload = json!({
+            "content": "",
+            "attachments": [{ "id": 0, "filename": filename }],
+        });
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
+        let form = reqwest::multipart::Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", part);
+
+        let response = self
+            .http
+            .post(format!("{API_BASE}/channels/{channel_id}/messages"))
+            .header(reqwest::header::AUTHORIZATION, &self.token)
+            .multipart(form)
+            .send()
+            .await
+            .context("upload failed")?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("discord returned {status}: {}", truncate(&text, 300));
+        }
+        serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse response: {}", truncate(&text, 300)))
     }
 
     pub async fn send_typing(&self, channel_id: &str) -> Result<()> {

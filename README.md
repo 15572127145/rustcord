@@ -22,6 +22,13 @@ yes this is slop, no i don't care
 - friends page with incoming/outgoing requests (accept/ignore/cancel) and one-click dms
 - message search: per-server from a channel header, per-channel in dms
 - active threads are listed under their parent channel and open like any channel
+- forum channels list their posts (read only, creating posts isn't in yet)
+- guild folders from your discord settings, collapse by clicking the folder tile
+- role colors in the member list and on message authors
+- emoji picker above the composer (reacts when a message is selected); `attach` takes a
+  file path and uploads it (no native file dialog in this ui)
+- in-app toast for messages that land in another channel, click to jump
+- rate-limit headers (`X-RateLimit-*`) are tracked per route and global limits are respected
 - recent messages and unread counts are cached on disk, so channels open instantly after
   a restart (bounded to 50 channels x 100 messages, never includes the token)
 - avatars, guild icons, attached images and embed images are fetched and rendered

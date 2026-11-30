@@ -154,6 +154,10 @@ impl Channel {
         self.kind == ChannelKind::Category
     }
 
+    pub fn is_forum(&self) -> bool {
+        self.kind == ChannelKind::Forum
+    }
+
     /// Prefix shown in front of the channel name in the sidebar.
     pub fn sigil(&self) -> &'static str {
         if self.is_voice() {
@@ -268,6 +272,32 @@ impl Embed {
     pub fn accent(&self) -> u32 {
         self.color.unwrap_or(0x4f545c)
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Role {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub hoist: bool,
+}
+
+/// A guild folder as stored in the user's settings. `guild_ids` is in rail order.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GuildFolder {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub guild_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

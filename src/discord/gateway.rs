@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use super::Event;
-use super::model::{Channel, Emoji, GuildMember, Message, Presence, User, VoiceState};
+use super::model::{Channel, Emoji, GuildMember, Message, Presence, Role, User, VoiceState};
 
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -323,6 +323,26 @@ async fn connect_and_run(
                                         presences,
                                     })
                                     .await;
+                                // role definitions, for member and author colors
+                                let roles: Vec<Role> = data["roles"]
+                                    .as_array()
+                                    .map(|roles| {
+                                        roles
+                                            .iter()
+                                            .filter_map(|role| {
+                                                serde_json::from_value::<Role>(role.clone()).ok()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !roles.is_empty() {
+                                    let _ = events
+                                        .send(Event::GuildRoles {
+                                            guild_id: guild_id.to_string(),
+                                            roles,
+                                        })
+                                        .await;
+                                }
                                 // active threads come with the guild, not with /guilds/{id}/channels
                                 let threads: Vec<Channel> = data["threads"]
                                     .as_array()

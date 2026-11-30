@@ -1,6 +1,6 @@
 [package]
 name = "rustcord"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 [dependencies]
@@ -9,7 +9,7 @@ async-channel = "2.5.0"
 bytes = "1.10.1"
 futures-util = "0.3.34"
 gpui = "0.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "brotli", "http2", "charset"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "brotli", "http2", "charset", "multipart"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

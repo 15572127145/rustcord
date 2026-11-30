@@ -5,7 +5,7 @@ pub mod model;
 use async_channel::{Receiver, Sender};
 
 use api::Api;
-use model::{Channel, Emoji, Guild, GuildMember, Message, Presence, Relationship, User, VoiceState};
+use model::{Channel, Emoji, Guild, GuildFolder, GuildMember, Message, Presence, Relationship, Role, User, VoiceState};
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -20,6 +20,9 @@ pub enum Command {
     SendTyping(String),
     AckChannel { channel_id: String, message_id: String },
     FetchRelationships,
+    FetchUserSettings,
+    FetchForumThreads(String),
+    UploadFile { channel_id: String, path: String },
     AcceptFriend(String),
     RemoveFriend(String),
     OpenDm(String),
@@ -83,6 +86,9 @@ pub enum Event {
     Threads { guild_id: String, threads: Vec<Channel> },
     ThreadUpserted { guild_id: String, thread: Channel },
     ThreadRemoved { guild_id: String, thread_id: String },
+    GuildRoles { guild_id: String, roles: Vec<Role> },
+    GuildFolders(Vec<GuildFolder>),
+    ForumThreads { channel_id: String, threads: Vec<Channel> },
     Error(String),
     LoginFailed(String),
     Status(String),
@@ -216,6 +222,22 @@ async fn handle_command(api: Api, command: Command, events: Sender<Event>) {
             .ack_message(&channel_id, &message_id)
             .await
             .map(|()| Some(Event::ChannelAcked { channel_id })),
+        Command::FetchUserSettings => api.user_settings().await.map(|folders| {
+            Some(Event::GuildFolders(
+                folders
+                    .into_iter()
+                    .filter_map(|folder| serde_json::from_value::<GuildFolder>(folder).ok())
+                    .collect(),
+            ))
+        }),
+        Command::UploadFile { channel_id, path } => api
+            .upload_file(&channel_id, &path)
+            .await
+            .map(|message| Some(Event::MessageSent(message))),
+        Command::FetchForumThreads(channel_id) => api
+            .forum_threads(&channel_id)
+            .await
+            .map(|threads| Some(Event::ForumThreads { channel_id, threads })),
         Command::FetchRelationships => api
             .relationships()
             .await
