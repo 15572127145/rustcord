@@ -26,7 +26,8 @@ yes this is slop, no i don't care
 - guild folders from your discord settings, collapse by clicking the folder tile
 - role colors in the member list and on message authors
 - emoji picker above the composer (reacts when a message is selected); custom emoji
-  reactions render as images
+  render from the cdn, inline in messages and in reaction chips
+- `browse` opens an in-app file picker for uploads (there is no native dialog in gpui)
 - uploads: `attach` takes a file path, or drag files onto the composer (no native file
   dialog in this ui)
 - in-app toast for messages that land in another channel, click to jump

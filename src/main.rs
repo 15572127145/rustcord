@@ -7,6 +7,7 @@ mod store;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_channel::Sender;
@@ -19,7 +20,8 @@ use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use gpui::{
     AnyElement, App, Application, Bounds, Context, FocusHandle, FontWeight, HighlightStyle,
     KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, StyledText, Window,
-    ExternalPaths, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    ExternalPaths, TextStyle, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb,
+    size,
 };
 use rustcord::discord::{
     self, Command, Event, model::Channel, model::ChannelKind, model::Embed, model::Guild,
@@ -161,6 +163,12 @@ fn preview(text: &str, max: usize) -> String {
     out
 }
 
+struct FileBrowser {
+    dir: PathBuf,
+    entries: Vec<(PathBuf, bool)>,
+    error: Option<String>,
+}
+
 struct ReplyTarget {
     message_id: String,
     author: String,
@@ -237,6 +245,7 @@ struct Rustcord {
     attach_open: bool,
     /// name, preview, channel id, when
     toast: Option<(String, String, String, Instant)>,
+    browser: Option<FileBrowser>,
     /// channels fetched from the api this session; a disk-cached channel is
     /// shown immediately but still refreshed once
     fresh: HashSet<String>,
@@ -295,6 +304,7 @@ impl Rustcord {
             emoji_picker: false,
             attach_open: false,
             toast: None,
+            browser: None,
             fresh: HashSet::new(),
             dirty: false,
             last_save: Instant::now(),
@@ -373,6 +383,7 @@ impl Rustcord {
         self.emoji_picker = false;
         self.attach_open = false;
         self.toast = None;
+        self.browser = None;
         self.login_open = true;
         self.connecting = true;
         self.login_error = None;
@@ -2101,11 +2112,14 @@ impl Rustcord {
         }
 
         if !message.content.trim().is_empty() {
-            column = column.child(
-                div()
-                    .text_sm()
-                    .child(StyledText::new(content).with_default_highlights(&text_style, highlights)),
-            );
+            let body = if format::has_custom_emoji(&content) {
+                self.render_rich_content(&content, &highlights, &text_style)
+            } else {
+                StyledText::new(content)
+                    .with_default_highlights(&text_style, highlights)
+                    .into_any_element()
+            };
+            column = column.child(div().text_sm().child(body));
         }
 
         for attachment in &message.attachments {
@@ -3223,6 +3237,202 @@ impl Rustcord {
             .into_any_element()
     }
 
+    fn open_browser(&mut self) {
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.load_dir(dir);
+    }
+
+    fn load_dir(&mut self, dir: PathBuf) {
+        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+        let mut error = None;
+        match std::fs::read_dir(&dir) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let is_dir = path.is_dir();
+                    entries.push((path, is_dir));
+                    if entries.len() >= 400 {
+                        break;
+                    }
+                }
+                entries.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| a.0.file_name().cmp(&b.0.file_name()))
+                });
+            }
+            Err(err) => error = Some(err.to_string()),
+        }
+        self.browser = Some(FileBrowser {
+            dir,
+            entries,
+            error,
+        });
+    }
+
+    fn render_browser(&self, browser: &FileBrowser, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(error) = browser.error.as_ref() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(DANGER))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        for (index, (path, is_dir)) in browser.entries.iter().enumerate() {
+            let path = path.clone();
+            let is_dir = *is_dir;
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("browse-{index}")))
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(BG_HOVER)))
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, cx| {
+                            if is_dir {
+                                this.load_dir(path.clone());
+                            } else if let Some(channel_id) = this.selected_channel.clone() {
+                                this.send_command(Command::UploadFile {
+                                    channel_id,
+                                    path: path.to_string_lossy().to_string(),
+                                });
+                                this.browser = None;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(div().w(px(28.)).text_color(rgb(MUTED)).child(if is_dir {
+                        "dir"
+                    } else {
+                        "file"
+                    }))
+                    .child(div().flex_1().text_color(rgb(TEXT)).child(label))
+                    .into_any_element(),
+            );
+        }
+
+        let parent = browser.dir.parent().map(|parent| parent.to_path_buf());
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mb_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BG_RAIL))
+            .bg(rgb(BG_SIDEBAR))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(
+                        div()
+                            .id("browse-up")
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(TEXT)))
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, cx| {
+                                if let Some(parent) = parent.clone() {
+                                    this.load_dir(parent);
+                                    cx.notify();
+                                }
+                            }))
+                            .child("up"),
+                    )
+                    .child(
+                        div()
+                            .id("browse-close")
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(DANGER)))
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                                this.browser = None;
+                                cx.notify();
+                            }))
+                            .child("close"),
+                    )
+                    .child(div().flex_1().child(browser.dir.display().to_string())),
+            )
+            .child(
+                div()
+                    .id("browse-entries")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_rich_content(
+        &self,
+        text: &str,
+        highlights: &[(std::ops::Range<usize>, HighlightStyle)],
+        text_style: &TextStyle,
+    ) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mut offset = 0usize;
+        for token in text.split_inclusive([' ', '\n']) {
+            let start = offset;
+            offset += token.len();
+            let newlines = token.chars().rev().take_while(|c| *c == '\n').count();
+            let piece = &token[..token.len() - newlines];
+            if !piece.is_empty() {
+                if let Some((_name, id)) = format::custom_emoji(piece.trim()) {
+                    children.push(
+                        img(format!(
+                            "https://cdn.discordapp.com/emojis/{id}.png?size=48"
+                        ))
+                        .size(px(20.))
+                        .into_any_element(),
+                    );
+                } else {
+                    let clipped = format::clip_highlights(highlights, start..start + piece.len());
+                    children.push(
+                        StyledText::new(piece.to_string())
+                            .with_default_highlights(text_style, clipped)
+                            .into_any_element(),
+                    );
+                }
+            }
+            for _ in 0..newlines {
+                children.push(div().w_full().h(px(0.)).into_any_element());
+            }
+        }
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .children(children)
+            .into_any_element()
+    }
+
     fn render_emoji_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         const EMOJI: [&str; 24] = [
             "👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🎉", "🔥", "✅", "❌", "👀", "🙏", "💀",
@@ -3439,8 +3649,35 @@ impl Rustcord {
                                         },
                                     ))
                                     .child("attach"),
+                            )
+                            .child(
+                                div()
+                                    .id("browse-toggle")
+                                    .pl_2()
+                                    .text_xs()
+                                    .text_color(if self.browser.is_some() {
+                                        rgb(ACCENT)
+                                    } else {
+                                        rgb(MUTED)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(
+                                        |this, _: &gpui::ClickEvent, _window, cx| {
+                                            if this.browser.is_some() {
+                                                this.browser = None;
+                                            } else {
+                                                this.open_browser();
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child("browse"),
                             ),
                     )
+                    .when_some(self.browser.as_ref(), |this, browser| {
+                        this.child(self.render_browser(browser, cx))
+                    })
                     .when(self.emoji_picker, |this| {
                         this.child(self.render_emoji_picker(cx))
                     })

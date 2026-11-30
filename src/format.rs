@@ -340,11 +340,13 @@ fn parse_angle(text: &str, style: Style, out: &mut Emitter, names: &Names) -> Op
         return Some(consumed);
     }
     if let Some(name) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':')) {
-        if let Some((name, _)) = name.split_once(':') {
-            out.push_char(':', style);
-            out.push(name, style);
-            out.push_char(':', style);
-            return Some(consumed);
+        if let Some((name, id)) = name.split_once(':') {
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                // keep the token verbatim; the ui swaps in the cdn image
+                out.push(&text[..consumed], style);
+                let _ = name;
+                return Some(consumed);
+            }
         }
     }
     if let Some(stamp) = inner.strip_prefix("t:") {
@@ -357,6 +359,41 @@ fn parse_angle(text: &str, style: Style, out: &mut Emitter, names: &Names) -> Op
         return Some(consumed);
     }
     None
+}
+
+/// `<:name:id>` / `<a:name:id>` -> `(name, id)`.
+pub fn custom_emoji(token: &str) -> Option<(String, String)> {
+    let inner = token
+        .strip_prefix("<:")
+        .or_else(|| token.strip_prefix("<a:"))?
+        .strip_suffix('>')?;
+    let (name, id) = inner.split_once(':')?;
+    if name.is_empty() || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((name.to_string(), id.to_string()))
+}
+
+pub fn has_custom_emoji(text: &str) -> bool {
+    text.contains("<:")
+        || text.contains("<a:")
+}
+
+/// Highlight ranges clipped to `slice`, rebased to start at 0. used when the
+/// renderer splits text into tokens so emoji images can sit inline.
+pub fn clip_highlights(
+    highlights: &[(Range<usize>, HighlightStyle)],
+    slice: Range<usize>,
+) -> Highlights {
+    let mut clipped = Vec::new();
+    for (range, style) in highlights {
+        let start = range.start.max(slice.start);
+        let end = range.end.min(slice.end);
+        if start < end {
+            clipped.push((start - slice.start..end - slice.start, *style));
+        }
+    }
+    clipped
 }
 
 /// unix seconds -> `YYYY-MM-DD HH:MM UTC`, no date crate needed.
@@ -448,6 +485,29 @@ mod tests {
             assert!(range.end <= out.len());
             last = range.end;
         }
+    }
+
+    #[test]
+    fn keeps_custom_emoji_tokens_for_the_ui() {
+        let (out, _) = render("hi <:blob:123456>!", &Names::default());
+        assert_eq!(out, "hi <:blob:123456>!");
+        assert!(has_custom_emoji(&out));
+        assert_eq!(
+            custom_emoji("<:blob:123456>"),
+            Some(("blob".to_string(), "123456".to_string()))
+        );
+        assert_eq!(custom_emoji("<a:party:999>").unwrap().0, "party");
+        assert_eq!(custom_emoji("<:blob:notanid>"), None);
+        assert!(!has_custom_emoji("plain text"));
+    }
+
+    #[test]
+    fn clips_highlights_to_a_slice() {
+        let (_, highlights) = render("**bold** and plain", &Names::default());
+        let clipped = clip_highlights(&highlights, 0..4);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].0, 0..4);
+        assert!(clip_highlights(&highlights, 9..14).is_empty());
     }
 
     #[test]

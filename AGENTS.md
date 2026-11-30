@@ -109,6 +109,12 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   `with_default_highlights`, so the parent div's text size still applies.
 - typing indicators are stored with an `Instant` and filtered against `TYPING_TIMEOUT`;
   outgoing typing is throttled by `TYPING_THROTTLE`.
+- messages that contain custom emoji are rendered token by token
+  (`render_rich_content`) so images can sit inline; every other message stays a single
+  `StyledText`, which wraps better. don't switch everything to tokens, code spans look
+  worse that way.
+- the attach flow has an in-app directory browser (`FileBrowser`) because gpui has no
+  file dialog; drag-and-drop goes through `on_drop::<ExternalPaths>`.
 - images are plain `img("https://...")` elements. gpui needs a global http client for
   those, so `main` installs `ReqwestHttpClient` (in `main.rs`) via `set_http_client`.
   without it every image silently fails.
