@@ -86,7 +86,10 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   composer (`on_drop::<ExternalPaths>`), there is no file dialog. the multipart call is in
   `api::upload_file`. forum posts are created from the composer too.
 - `api.rs` tracks `X-RateLimit-*` per `METHOD path` bucket and a global pause; when adding
-  a new request helper, go through `request`/`send` so it inherits that.
+  a new request helper, go through `request`/`send` so it inherits that. bucket keys come
+  from `Api::route_key`, which folds snowflakes to `:id` so every send in a channel shares
+  one bucket. per-id buckets silently disable the limiter. a 429 sleeps the full
+  `retry_after`; do not clamp it short.
 - voice is **state only**: `GUILD_CREATE` carries the initial `voice_states` roster and
   `VOICE_STATE_UPDATE` patches it, which the ui keeps in `Rustcord::voice` and renders
   under voice channel rows. there is no rtp/webrtc code and there shouldn't be without a
@@ -124,6 +127,27 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   discord clients clear their badges.
 - the composer keeps a byte cursor (`Rustcord::cursor`); when editing it insert at the
   cursor, never at the end of the string.
+- the friends page has an add-friend field (`friend_input` + `on_friend_key`) that sends
+  `Command::SendFriendRequest`. it accepts a user id or `username#discriminator`; the
+  api picks the endpoint.
+
+## client fingerprint
+
+`src/discord/client_props.rs` owns the identity sent to discord: user agent,
+`browser_version`, build number and the `X-Super-Properties` json. both the gateway
+`IDENTIFY` and the rest header are built from it, because a mismatch between them marks
+the session as a patched client, which is the fastest way to get an account flagged.
+
+- never hardcode a version in one place and not the other; `browser_version()` and
+  `user_agent()` are both derived from `CHROME_MAJOR`.
+- `encoded()` is hand-rolled base64 so we don't pull a crate in for it. there are
+  reference-vector tests.
+
+## testing without an account
+
+`api.rs` reads `RUSTCORD_API_BASE` so the client can be pointed at a local stub. the tests
+in `api.rs` spin a `TcpListener` and assert the fingerprint headers and that a 429 waits
+out `retry_after`. extend those instead of testing against live discord.
 
 ## tokens
 
