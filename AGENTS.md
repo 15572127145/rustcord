@@ -39,6 +39,7 @@ DISCORD_TOKEN='...' cargo run --bin headless -- 20 --send 'hello'
 ```
 src/main.rs             the whole ui: login screen, rail, channel list, messages, composer
 src/format.rs           discord markdown (and mentions/links) -> text + style ranges for gpui
+src/store.rs            bounded on-disk cache of channel history + unread counts
 src/discord/api.rs      rest client
 src/discord/gateway.rs  websocket gateway, reconnects forever with backoff
 src/discord/model.rs    serde models + display helpers (display_name, initials, ...)
@@ -67,7 +68,10 @@ tokio runtime, the rest client and the gateway task. ui code only talks to it th
   socket replays missed dispatches instead of re-identifying. an `INVALID_SESSION` with
   `false` drops the session and a fresh identify follows.
 - message state lives in the ui (`Rustcord::messages`, a per-channel cache), not in the
-  worker. dispatch handlers patch that cache: create/update replace by id, deletes retain,
+  worker. `src/store.rs` mirrors it to `~/.cache/rustcord/cache.json` (50 channels x 100
+  messages), throttled and flushed by a 10s timer. `Rustcord::fresh` tracks what was
+  fetched this session so a disk-cached channel still refreshes once on open. the cache
+  never holds the token. dispatch handlers patch that cache: create/update replace by id, deletes retain,
   reaction events patch counts. keep the cache authoritative instead of refetching a
   channel on every event.
 - a command that has nothing to report (typing, reactions) returns `Ok(None)` from

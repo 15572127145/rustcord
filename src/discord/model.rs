@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct User {
     pub id: String,
     pub username: String,
@@ -166,7 +166,7 @@ impl Channel {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Attachment {
     #[serde(default)]
     pub id: String,
@@ -204,7 +204,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmbedAuthor {
     #[serde(default)]
     pub name: String,
@@ -212,7 +212,7 @@ pub struct EmbedAuthor {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmbedField {
     #[serde(default)]
     pub name: String,
@@ -222,7 +222,7 @@ pub struct EmbedField {
     pub inline: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmbedMedia {
     #[serde(default)]
     pub url: String,
@@ -232,13 +232,13 @@ pub struct EmbedMedia {
     pub height: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmbedFooter {
     #[serde(default)]
     pub text: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Embed {
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
@@ -358,7 +358,7 @@ impl VoiceState {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Emoji {
     #[serde(default)]
     pub id: Option<String>,
@@ -388,7 +388,7 @@ impl Emoji {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Reaction {
     #[serde(default)]
     pub count: u32,
@@ -397,7 +397,7 @@ pub struct Reaction {
     pub emoji: Emoji,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Message {
     pub id: String,
     #[serde(default)]

@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod format;
+mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -221,6 +222,11 @@ struct Rustcord {
     friends_view: bool,
     search_open: bool,
     search_results: Option<(String, Vec<Message>)>,
+    /// channels fetched from the api this session; a disk-cached channel is
+    /// shown immediately but still refreshed once
+    fresh: HashSet<String>,
+    dirty: bool,
+    last_save: Instant,
     typing: HashMap<String, (String, Instant)>,
     selected_message: Option<String>,
     replying_to: Option<ReplyTarget>,
@@ -248,6 +254,8 @@ impl Rustcord {
         let input_focus = cx.focus_handle();
         window.focus(&input_focus);
 
+        let (cached_messages, cached_unread) = store::Store::load().into_parts();
+
         let mut this = Self {
             user: None,
             guilds: Vec::new(),
@@ -255,8 +263,8 @@ impl Rustcord {
             channels: Vec::new(),
             selected_guild: None,
             selected_channel: None,
-            messages: HashMap::new(),
-            unread: HashMap::new(),
+            messages: cached_messages,
+            unread: cached_unread,
             voice: HashMap::new(),
             members: HashMap::new(),
             last_ack: HashMap::new(),
@@ -264,6 +272,9 @@ impl Rustcord {
             friends_view: false,
             search_open: false,
             search_results: None,
+            fresh: HashSet::new(),
+            dirty: false,
+            last_save: Instant::now(),
             typing: HashMap::new(),
             selected_message: None,
             replying_to: None,
@@ -288,6 +299,22 @@ impl Rustcord {
             this.begin_login(token, cx);
         }
 
+        // flush the cache even if the user stops touching the app
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            let alive = this.update(cx, |this, _cx| {
+                if this.dirty {
+                    this.save_cache();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
         this
     }
 
@@ -310,6 +337,7 @@ impl Rustcord {
         self.voice.clear();
         self.members.clear();
         self.last_ack.clear();
+        self.fresh.clear();
         self.friends.clear();
         self.friends_view = false;
         self.search_open = false;
@@ -366,6 +394,7 @@ impl Rustcord {
         self.selected_channel = None;
         self.messages.clear();
         self.unread.clear();
+        self.fresh.clear();
         self.typing.clear();
         self.voice.clear();
         self.members.clear();
@@ -382,6 +411,21 @@ impl Rustcord {
         self.loading = false;
         self.connecting = false;
         self.status = "signed out".to_string();
+        self.save_cache();
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.last_save.elapsed() < Duration::from_secs(3) {
+            self.dirty = true;
+            return;
+        }
+        self.save_cache();
+    }
+
+    fn save_cache(&mut self) {
+        self.dirty = false;
+        self.last_save = Instant::now();
+        store::Store::capture(&self.messages, &self.unread).save();
     }
 
     fn send_command(&self, command: Command) {
@@ -440,15 +484,34 @@ impl Rustcord {
             }
             Event::Messages {
                 channel_id,
-                messages,
+                mut messages,
             } => {
                 let selected = self.selected_channel.as_deref() == Some(channel_id.as_str());
+                // the cached copy may hold messages newer than the page we just
+                // fetched (e.g. offlined for a while); keep those
+                if let Some(cached) = self.messages.get(&channel_id) {
+                    let ids: HashSet<String> =
+                        messages.iter().map(|message| message.id.clone()).collect();
+                    let newest = messages.last().map(|message| message.timestamp.clone());
+                    for message in cached {
+                        let newer = newest
+                            .as_ref()
+                            .map(|newest| message.timestamp.as_str() > newest.as_str())
+                            .unwrap_or(true);
+                        if newer && !ids.contains(&message.id) {
+                            messages.push(message.clone());
+                        }
+                    }
+                    messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+                }
                 self.messages.insert(channel_id.clone(), messages);
+                self.fresh.insert(channel_id.clone());
                 self.unread.remove(&channel_id);
                 if selected {
                     self.messages_scroll.scroll_to_bottom();
                     self.ack_current();
                 }
+                self.mark_dirty();
             }
             Event::OlderMessages {
                 channel_id,
@@ -463,6 +526,7 @@ impl Rustcord {
                     .collect();
                 older.append(existing);
                 *existing = older;
+                self.mark_dirty();
             }
             Event::MessageCreated(message) => {
                 let channel_id = message.channel_id.clone();
@@ -489,6 +553,7 @@ impl Rustcord {
                 } else if !mine {
                     *self.unread.entry(channel_id).or_default() += 1;
                 }
+                self.mark_dirty();
             }
             Event::MessageSent(message) => {
                 let channel_id = message.channel_id.clone();
@@ -499,6 +564,7 @@ impl Rustcord {
                     self.messages_scroll.scroll_to_bottom();
                     self.ack_current();
                 }
+                self.mark_dirty();
             }
             Event::MessageUpdated(message) => {
                 if let Some(messages) = self.messages.get_mut(&message.channel_id) {
@@ -509,6 +575,7 @@ impl Rustcord {
                         *existing = message;
                     }
                 }
+                self.mark_dirty();
             }
             Event::MessageDeleted {
                 channel_id,
@@ -517,6 +584,7 @@ impl Rustcord {
                 if let Some(messages) = self.messages.get_mut(&channel_id) {
                     messages.retain(|message| message.id != message_id);
                 }
+                self.mark_dirty();
                 if self.selected_message.as_deref() == Some(message_id.as_str()) {
                     self.selected_message = None;
                 }
@@ -545,6 +613,7 @@ impl Rustcord {
                 if let Some(messages) = self.messages.get_mut(&channel_id) {
                     messages.retain(|message| !message_ids.contains(&message.id));
                 }
+                self.mark_dirty();
             }
             Event::ReactionAdded {
                 channel_id,
@@ -567,6 +636,7 @@ impl Rustcord {
                         }
                     }
                 });
+                self.mark_dirty();
             }
             Event::ReactionRemoved {
                 channel_id,
@@ -589,6 +659,7 @@ impl Rustcord {
                         }
                     }
                 });
+                self.mark_dirty();
             }
             Event::ReactionsCleared {
                 channel_id,
@@ -597,6 +668,7 @@ impl Rustcord {
                 self.update_message(&channel_id, &message_id, |message| {
                     message.reactions.clear();
                 });
+                self.mark_dirty();
             }
             Event::VoiceStates { guild_id, states } => {
                 let mut channels: HashMap<String, Vec<VoiceMember>> = HashMap::new();
@@ -800,15 +872,18 @@ impl Rustcord {
         self.cancel_edit();
         self.unread.remove(&channel_id);
         self.typing.remove(&channel_id);
-        if !self.messages.contains_key(&channel_id) {
+        if !self.fresh.contains(&channel_id) {
+            // cached channels show immediately but still refresh once
             self.send_command(Command::FetchMessages {
-                channel_id,
+                channel_id: channel_id.clone(),
                 limit: HISTORY_PAGE,
             });
-        } else {
+        }
+        if self.messages.contains_key(&channel_id) {
             self.messages_scroll.scroll_to_bottom();
             self.ack_current();
         }
+        self.mark_dirty();
     }
 
     /// Tells discord the channel is read so badges clear on other clients.

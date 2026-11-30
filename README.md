@@ -19,6 +19,10 @@ yes this is slop, no i don't care
 - date dividers, author grouping, replies, edited markers, reaction chips
 - click a message for reply / edit / delete / react; type with a live typing indicator
 - member list for the selected server with presence dots (online/idle/dnd/offline)
+- friends page with incoming/outgoing requests (accept/ignore/cancel) and one-click dms
+- message search: per-server from a channel header, per-channel in dms
+- recent messages and unread counts are cached on disk, so channels open instantly after
+  a restart (bounded to 50 channels x 100 messages, never includes the token)
 - avatars, guild icons, attached images and embed images are fetched and rendered
 - voice channels show who is connected and whether they are muted (no audio, this is not
   a voice client)
